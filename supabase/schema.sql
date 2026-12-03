@@ -1,0 +1,146 @@
+-- TuitionBoard schema (Step 1)
+-- Run in the Supabase SQL editor. Uses gen_random_uuid() (pgcrypto is enabled
+-- by default on Supabase; run "create extension if not exists pgcrypto;" if needed).
+
+create extension if not exists pgcrypto;
+
+-- ============ profiles ============
+create table if not exists profiles (
+  id uuid primary key references auth.users (id) on delete cascade,
+  name text not null,
+  email text not null,
+  role text not null check (role in ('tutor', 'student')),
+  created_at timestamptz not null default now()
+);
+
+alter table profiles enable row level security;
+
+-- Users can SELECT, INSERT and UPDATE only their own row.
+create policy "profiles_select_own" on profiles
+  for select to authenticated using (auth.uid() = id);
+
+create policy "profiles_insert_own" on profiles
+  for insert to authenticated with check (auth.uid() = id);
+
+create policy "profiles_update_own" on profiles
+  for update to authenticated using (auth.uid() = id) with check (auth.uid() = id);
+
+-- ============ rooms ============
+create table if not exists rooms (
+  id uuid primary key default gen_random_uuid(),
+  tutor_id uuid not null references profiles (id) on delete cascade,
+  subject text not null,
+  form int not null check (form in (4, 5)),
+  chapter text not null,
+  locked boolean not null default false,
+  created_at timestamptz not null default now()
+);
+
+alter table rooms enable row level security;
+
+-- NOTE: Any authenticated user can SELECT rooms (not just the owning tutor).
+-- This keeps RLS simple for v1: students open a shared /room/[id] link and can
+-- read the room row to join without a separate invite/membership check.
+create policy "rooms_select_authenticated" on rooms
+  for select to authenticated using (true);
+
+-- Tutors can INSERT rooms where they are the tutor.
+create policy "rooms_insert_own_tutor" on rooms
+  for insert to authenticated with check (tutor_id = auth.uid());
+
+-- Tutors can UPDATE their own rooms.
+create policy "rooms_update_own_tutor" on rooms
+  for update to authenticated using (tutor_id = auth.uid()) with check (tutor_id = auth.uid());
+
+-- Tutors can DELETE their own rooms.
+create policy "rooms_delete_own_tutor" on rooms
+  for delete to authenticated using (tutor_id = auth.uid());
+
+-- ============ room_members ============
+-- NOTE: Students insert a row here when they open /room/[id] (join in one tap),
+-- and Vault card saves use the student from this table.
+create table if not exists room_members (
+  room_id uuid not null references rooms (id) on delete cascade,
+  student_id uuid not null references profiles (id) on delete cascade,
+  joined_at timestamptz not null default now(),
+  primary key (room_id, student_id)
+);
+
+alter table room_members enable row level security;
+
+-- Students can INSERT their own membership rows.
+create policy "room_members_insert_own_student" on room_members
+  for insert to authenticated with check (student_id = auth.uid());
+
+-- Students can SELECT their own membership rows.
+create policy "room_members_select_own_student" on room_members
+  for select to authenticated using (student_id = auth.uid());
+
+-- Tutors can SELECT membership rows for rooms they own.
+create policy "room_members_select_room_tutor" on room_members
+  for select to authenticated using (
+    exists (
+      select 1 from rooms r
+      where r.id = room_id and r.tutor_id = auth.uid()
+    )
+  );
+
+-- ============ board_strokes ============
+create table if not exists board_strokes (
+  id uuid primary key default gen_random_uuid(),
+  room_id uuid not null references rooms (id) on delete cascade,
+  data jsonb not null,
+  created_at timestamptz not null default now()
+);
+
+alter table board_strokes enable row level security;
+
+-- Any authenticated user can read strokes (needed to load the board on join/refresh).
+create policy "board_strokes_select_authenticated" on board_strokes
+  for select to authenticated using (true);
+
+-- Any authenticated user can insert strokes (tutor lock is enforced in the app).
+create policy "board_strokes_insert_authenticated" on board_strokes
+  for insert to authenticated with check (true);
+
+-- The room's tutor can DELETE strokes (e.g. clear board / undo).
+create policy "board_strokes_delete_room_tutor" on board_strokes
+  for delete to authenticated using (
+    exists (
+      select 1 from rooms r
+      where r.id = room_id and r.tutor_id = auth.uid()
+    )
+  );
+
+-- ============ vault_cards ============
+create table if not exists vault_cards (
+  id uuid primary key default gen_random_uuid(),
+  student_id uuid not null references profiles (id) on delete cascade,
+  room_id uuid references rooms (id) on delete set null,
+  subject text not null,
+  chapter text not null,
+  mistake_type text,
+  image_url text not null,
+  note text not null,
+  status text not null default 'still_unsure' check (status in ('got_it', 'still_unsure')),
+  created_at timestamptz not null default now()
+);
+
+alter table vault_cards enable row level security;
+
+-- Students can SELECT only their own Vault cards.
+create policy "vault_cards_select_own_student" on vault_cards
+  for select to authenticated using (student_id = auth.uid());
+
+-- Students can UPDATE only their own Vault cards (Got it / Still unsure).
+create policy "vault_cards_update_own_student" on vault_cards
+  for update to authenticated using (student_id = auth.uid()) with check (student_id = auth.uid());
+
+-- Tutors can INSERT Vault cards for rooms they own (Save to Vault).
+create policy "vault_cards_insert_room_tutor" on vault_cards
+  for insert to authenticated with check (
+    exists (
+      select 1 from rooms r
+      where r.id = room_id and r.tutor_id = auth.uid()
+    )
+  );
