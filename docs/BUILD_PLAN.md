@@ -5,8 +5,8 @@
 ## Current Status
 - [x] **PRD Setup:** [docs/PRD.md](./PRD.md) updated to match hackathon scope.
 - [x] **Step 0 — Vision Test:** [scripts/vision-test.ts](../scripts/vision-test.ts) created and verified against live `ilmu-vision-v1.3` (~1.64s response time, OpenAI-compatible `/chat/completions` format confirmed).
-- [ ] **Step 1 — Next.js Scaffold, Auth & Roles**
-- [ ] **Step 2 — Chapters & Rooms**
+- [x] **Step 1 — Next.js Scaffold, Auth & Roles** (Next.js 15.5 + Tailwind v4, `supabase/schema.sql` with `room_members`, email/password auth first, onboarding role picker)
+- [x] **Step 2 — Chapters & Rooms** (`lib/chapters.ts`, New Room form on `/dashboard`, `/room/[id]` with one-tap student join + copy-link for tutors)
 - [ ] **Step 3 — Custom HTML Canvas & Live Sync**
 - [ ] **Step 4 — Review Tool & AI Call (`lib/ai.ts` + `/api/review`)**
 - [ ] **Step 5 — Private Note Box & Sharing**
