@@ -1,10 +1,12 @@
 "use client";
 
-// PRIVACY RULE — AI review results must NEVER be sent on the room:{id}
-// Realtime channel; they stay in the tutor's client state until Share is
-// pressed. This component only ever broadcasts drawing data:
-// stroke_progress, stroke_end, undo, clear, and lock. Review/AI data is
-// handled elsewhere (tutor-client-only) and must not be added here.
+// PRIVACY RULE — AI review results and private notes must NEVER be sent on
+// the room:{id} Realtime channel; they stay in the tutor's client state until
+// the tutor presses Share. This component only ever broadcasts drawing data
+// (stroke_progress, stroke_end, undo, clear, lock) and the EXPLICITLY shared
+// note events `shared_note` / `shared_note_delete` — which carry only the
+// SharedNote subset ({ id, rect, verdict, title, explanation, x, y }), never
+// transcription, cropDataUrl, or raw /api/review results.
 
 import { useCallback, useEffect, useMemo, useRef, useState } from "react";
 import type { RealtimeChannel } from "@supabase/supabase-js";
@@ -18,6 +20,8 @@ import {
   isStroke,
 } from "@/lib/board-types";
 import type { BoardOp, NormalizedRect, Stroke } from "@/lib/board-types";
+import { isSharedNote } from "@/lib/note-types";
+import type { SharedNote } from "@/lib/note-types";
 
 type Tool = "pen" | "eraser" | "select";
 
@@ -82,6 +86,54 @@ function drawSelection(
   ctx.restore();
 }
 
+const CROP_MAX_WIDTH = 1024; // cap exported PNG width (aspect preserved)
+
+/**
+ * Render ONLY the white background + finalized strokes (no dashed selection
+ * rectangle, no remote drafts) onto an offscreen canvas, cropped to `rect`
+ * with the PNG width capped at CROP_MAX_WIDTH px. Returns a PNG data URL
+ * (or null if the canvas/crop is unusable).
+ */
+function cropSelectionToDataUrl(
+  canvas: HTMLCanvasElement,
+  strokes: Stroke[],
+  rect: NormalizedRect
+): string | null {
+  const wCss = canvas.clientWidth;
+  const hCss = canvas.clientHeight;
+  if (wCss === 0 || hCss === 0) return null;
+
+  // Crop size in device pixels (the canvas backing store resolution).
+  const cropW = rect.w * canvas.width;
+  const cropH = rect.h * canvas.height;
+  if (cropW < 1 || cropH < 1) return null;
+
+  const scale = Math.min(1, CROP_MAX_WIDTH / cropW);
+  const outW = Math.max(1, Math.round(cropW * scale));
+  const outH = Math.max(1, Math.round(cropH * scale));
+
+  const off = document.createElement("canvas");
+  off.width = outW;
+  off.height = outH;
+  const ctx = off.getContext("2d");
+  if (!ctx) return null;
+
+  // Opaque white background (eraser strokes are white too).
+  ctx.fillStyle = "#ffffff";
+  ctx.fillRect(0, 0, outW, outH);
+
+  // Transform so drawStroke's (x*wCss, y*hCss) output maps the crop region
+  // [rect.x*wCss .. (rect.x+rect.w)*wCss] onto [0..outW] (same for y).
+  // Line widths scale proportionally with the same factor.
+  const sx = outW / (rect.w * wCss);
+  const sy = outH / (rect.h * hCss);
+  ctx.setTransform(sx, 0, 0, sy, -rect.x * wCss * sx, -rect.y * hCss * sy);
+  for (const s of strokes) drawStroke(ctx, s, wCss, hCss);
+  ctx.setTransform(1, 0, 0, 1, 0, 0);
+
+  return off.toDataURL("image/png");
+}
+
 export default function Board({
   roomId,
   userId,
@@ -89,13 +141,39 @@ export default function Board({
   initialLocked,
   initialOps,
   onReviewSelect,
+  checkingRect,
+  children,
+  onSharedNote,
+  onSharedNoteDelete,
+  onChannelReconnect,
+  registerChannelActions,
 }: {
   roomId: string;
   userId: string;
   isTutor: boolean;
   initialLocked: boolean;
   initialOps: BoardOp[];
-  onReviewSelect?: (rect: NormalizedRect | null) => void;
+  onReviewSelect?: (
+    rect: NormalizedRect | null,
+    cropDataUrl?: string | null
+  ) => void;
+  /** Rect currently being AI-checked; shows a non-blocking "Checking..." badge. */
+  checkingRect?: NormalizedRect | null;
+  /** Rendered inside the board's `relative` overlay: rings + floating
+      NoteBoxes share the exact same % coordinate space as the canvas. */
+  children?: React.ReactNode;
+  /** A shared note arrived on room:{id} (validated with isSharedNote). */
+  onSharedNote?: (note: SharedNote) => void;
+  /** A shared note was deleted on room:{id} (id validated as string). */
+  onSharedNoteDelete?: (noteId: string) => void;
+  /** Fires whenever reloadBoard() runs (Realtime reconnect or tab-visible
+      restore) so the parent can also reload shared_notes. */
+  onChannelReconnect?: () => void;
+  /** Lets the parent broadcast shared-note events on this component's channel. */
+  registerChannelActions?: (actions: {
+    broadcastSharedNote: (note: SharedNote) => void;
+    broadcastSharedNoteDelete: (noteId: string) => void;
+  } | null) => void;
 }) {
   const supabase = useMemo(() => createClient(), []);
 
@@ -217,6 +295,8 @@ export default function Board({
   // ---------- reload (late join / refresh / reconnect / tab visible) ----------
 
   const reloadBoard = useCallback(async () => {
+    // Notify the parent so it also reloads shared_notes on reconnect.
+    onChannelReconnectRef.current?.();
     const { data: rows, error } = await supabase
       .from("board_strokes")
       .select("data")
@@ -253,7 +333,23 @@ export default function Board({
     if (room) setLocked(room.locked);
   }, [roomId, supabase, drawAll]);
 
+  // Latest-callback refs so reloadBoard / the channel effect stay stable
+  // across parent re-renders (and don't resubscribe the channel).
+  const onChannelReconnectRef = useRef(onChannelReconnect);
+  useEffect(() => {
+    onChannelReconnectRef.current = onChannelReconnect;
+  }, [onChannelReconnect]);
+
   // ---------- realtime channel ----------
+
+  // Latest-callback refs for shared-note events (kept out of the channel
+  // effect's deps so it never resubscribes on parent re-renders).
+  const onSharedNoteRef = useRef(onSharedNote);
+  const onSharedNoteDeleteRef = useRef(onSharedNoteDelete);
+  useEffect(() => {
+    onSharedNoteRef.current = onSharedNote;
+    onSharedNoteDeleteRef.current = onSharedNoteDelete;
+  }, [onSharedNote, onSharedNoteDelete]);
 
   useEffect(() => {
     const channel = supabase.channel(`room:${roomId}`, {
@@ -296,6 +392,18 @@ export default function Board({
           setLocked(msg.payload.locked);
         }
       })
+      .on("broadcast", { event: "shared_note" }, (msg) => {
+        // PRIVACY RULE: the payload must be a valid SharedNote (no
+        // transcription / cropDataUrl / mistake_type / chapter_guess).
+        const note = msg.payload?.note;
+        if (!isSharedNote(note)) return;
+        onSharedNoteRef.current?.(note);
+      })
+      .on("broadcast", { event: "shared_note_delete" }, (msg) => {
+        const noteId = msg.payload?.noteId;
+        if (typeof noteId !== "string") return;
+        onSharedNoteDeleteRef.current?.(noteId);
+      })
       .subscribe((status) => {
         if (status === "SUBSCRIBED") {
           // First subscribe: board was loaded server-side via initialOps.
@@ -310,10 +418,33 @@ export default function Board({
         }
       });
 
+    // Expose shared-note broadcasting to the parent (tutor only usage, but
+    // the channel is the single broadcast owner).
+    registerChannelActions?.({
+      broadcastSharedNote: (note: SharedNote) => {
+        channelRef.current?.send({
+          type: "broadcast",
+          event: "shared_note",
+          payload: { note },
+        });
+      },
+      broadcastSharedNoteDelete: (noteId: string) => {
+        channelRef.current?.send({
+          type: "broadcast",
+          event: "shared_note_delete",
+          payload: { noteId },
+        });
+      },
+    });
+
     return () => {
+      registerChannelActions?.(null);
       void channel.unsubscribe();
       channelRef.current = null;
     };
+    // registerChannelActions is a stable parent callback (stored in a ref
+    // there); excluded from deps to avoid channel resubscription churn.
+    // eslint-disable-next-line react-hooks/exhaustive-deps
   }, [roomId, supabase, drawAll, reloadBoard]);
 
   // Resync when the tab becomes visible again.
@@ -369,7 +500,12 @@ export default function Board({
     if (rect && Math.max(rect.w, rect.h) >= MIN_SELECTION_SIZE) {
       selectionRef.current = rect;
       setSelection(rect);
-      onReviewSelect?.(rect);
+      // Crop from the finalized strokes only (no selection rectangle).
+      const canvas = canvasRef.current;
+      const cropDataUrl = canvas
+        ? cropSelectionToDataUrl(canvas, strokesRef.current, rect)
+        : null;
+      onReviewSelect?.(rect, cropDataUrl);
     }
     drawAll();
   }
@@ -672,7 +808,9 @@ export default function Board({
       </div>
 
       {/* Fixed 16:10 aspect so every screen shows the same board. */}
-      <div className="relative aspect-[16/10] w-full max-w-5xl border bg-white">
+      <div
+        className="board-overlay relative aspect-[16/10] w-full max-w-5xl border bg-white"
+      >
         <canvas
           ref={canvasRef}
           className="absolute inset-0 h-full w-full touch-none"
@@ -683,6 +821,27 @@ export default function Board({
           onPointerCancel={handlePointerCancel}
           onContextMenu={(e) => e.preventDefault()}
         />
+        {/* Non-blocking "Checking..." badge: HTML overlay, canvas stays fully
+            usable (pointer-events-none, no re-render of canvas content). */}
+        {checkingRect && (
+          <div
+            className={`pointer-events-none absolute z-10 rounded border border-blue-600 bg-blue-600 px-1.5 py-0.5 text-xs text-white ${
+              checkingRect.y > 0.08 ? "-translate-y-full" : ""
+            }`}
+            style={{
+              left: `${Math.min(85, Math.max(0, checkingRect.x * 100))}%`,
+              top: `${Math.min(100, Math.max(0, checkingRect.y * 100))}%`,
+            }}
+          >
+            Checking...
+          </div>
+        )}
+        {/* Note overlay (rings + floating NoteBoxes): rendered above the canvas
+            in the same % coordinate space. pointer-events-none so untouched
+            areas pass through to the canvas; NoteBoxes opt back in. */}
+        <div className="pointer-events-none absolute inset-0 z-10">
+          {children}
+        </div>
       </div>
     </div>
   );

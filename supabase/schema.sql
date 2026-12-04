@@ -144,3 +144,48 @@ create policy "vault_cards_insert_room_tutor" on vault_cards
       where r.id = room_id and r.tutor_id = auth.uid()
     )
   );
+
+-- ============ shared_notes (Step 5) ============
+-- PRIVACY RULE: `data` jsonb holds ONLY the SharedNote the tutor explicitly
+-- shared: { id, rect, verdict, title, explanation, x, y }. It must NEVER
+-- contain transcription, cropDataUrl, mistake_type or chapter_guess —
+-- those are tutor-only and never leave the tutor's client state.
+create table if not exists shared_notes (
+  id uuid primary key,
+  room_id uuid not null references rooms (id) on delete cascade,
+  data jsonb not null,
+  created_at timestamptz not null default now()
+);
+
+alter table shared_notes enable row level security;
+
+-- The room's tutor can INSERT shared notes.
+create policy "shared_notes_insert_room_tutor" on shared_notes
+  for insert to authenticated with check (
+    exists (
+      select 1 from rooms r
+      where r.id = room_id and r.tutor_id = auth.uid()
+    )
+  );
+
+-- The room's tutor can DELETE shared notes.
+create policy "shared_notes_delete_room_tutor" on shared_notes
+  for delete to authenticated using (
+    exists (
+      select 1 from rooms r
+      where r.id = room_id and r.tutor_id = auth.uid()
+    )
+  );
+
+-- The room's tutor OR a joined student can SELECT shared notes.
+create policy "shared_notes_select_tutor_or_member" on shared_notes
+  for select to authenticated using (
+    exists (
+      select 1 from rooms r
+      where r.id = shared_notes.room_id and r.tutor_id = auth.uid()
+    )
+    or exists (
+      select 1 from room_members rm
+      where rm.room_id = shared_notes.room_id and rm.student_id = auth.uid()
+    )
+  );

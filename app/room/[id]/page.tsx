@@ -3,9 +3,11 @@ import { notFound, redirect } from "next/navigation";
 import { createClient } from "@/lib/supabase/server";
 import LogoutButton from "@/components/LogoutButton";
 import CopyLinkButton from "@/components/CopyLinkButton";
-import Board from "@/components/Board";
+import RoomWorkspace from "@/components/RoomWorkspace";
 import { isBoardOp } from "@/lib/board-types";
 import type { BoardOp } from "@/lib/board-types";
+import { isSharedNote } from "@/lib/note-types";
+import type { SharedNote } from "@/lib/note-types";
 
 export default async function RoomPage({
   params,
@@ -89,6 +91,18 @@ export default async function RoomPage({
     .map((row) => (row.data ?? null) as unknown)
     .filter(isBoardOp);
 
+  // Load previously shared notes (tutor and joined students can SELECT via
+  // RLS; for students the room_members upsert above has already run so the
+  // shared_notes_select_tutor_or_member policy succeeds on first visit).
+  const { data: sharedNoteRows } = await supabase
+    .from("shared_notes")
+    .select("data")
+    .eq("room_id", room.id)
+    .order("created_at", { ascending: true });
+  const initialSharedNotes: SharedNote[] = (sharedNoteRows ?? [])
+    .map((row) => (row.data ?? null) as unknown)
+    .filter(isSharedNote);
+
   return (
     <main className="p-4">
       <div className="mb-2 flex items-center justify-between gap-2 text-sm">
@@ -113,12 +127,13 @@ export default async function RoomPage({
 
       {isOwnerTutor && <CopyLinkButton roomId={room.id} />}
 
-      <Board
+      <RoomWorkspace
         roomId={room.id}
         userId={user.id}
         isTutor={isOwnerTutor}
         initialLocked={room.locked}
         initialOps={initialOps}
+        initialSharedNotes={initialSharedNotes}
       />
     </main>
   );

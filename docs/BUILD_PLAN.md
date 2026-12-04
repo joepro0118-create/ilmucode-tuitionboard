@@ -8,8 +8,8 @@
 - [x] **Step 1 — Next.js Scaffold, Auth & Roles** (Next.js 15.5 + Tailwind v4, `supabase/schema.sql` with `room_members`, email/password auth first, onboarding role picker)
 - [x] **Step 2 — Chapters & Rooms** (`lib/chapters.ts`, New Room form on `/dashboard`, `/room/[id]` with one-tap student join + copy-link for tutors)
 - [x] **Step 3 — Custom HTML Canvas & Live Sync** (`lib/board-types.ts` normalised coords + `applyOps`, `components/Board.tsx` pointer-events canvas, throttled Realtime Broadcast on `room:{id}`, `board_strokes` persistence with 1 retry, reload on reconnect/tab-visible, tutor lock + Review select tool)
-- [ ] **Step 4 — Review Tool & AI Call (`lib/ai.ts` + `/api/review`)**
-- [ ] **Step 5 — Private Note Box & Sharing**
+- [x] **Step 4 — Review Tool & AI Call (`lib/ai.ts` + `/api/review`)**
+- [x] **Step 5 — Private Note Box & Sharing** (`lib/note-types.ts` with `SharedNote`/`NoteItem` + `isSharedNote` guard, `components/NoteBox.tsx` draggable/resizable/minimisable floating note (tutor: transcription + mistake_type + Share/Dismiss/Save-to-Vault; student: shared subset only), board rings, `shared_notes` table + RLS in `supabase/schema.sql`, `shared_note`/`shared_note_delete` broadcasts on `room:{id}`, "Don't screen-share this tab" tutor banner, reload of shared notes on reconnect/tab-visible)
 - [ ] **Step 6 — Mistake Vault (`/vault`)**
 
 ---

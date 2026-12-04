@@ -1,0 +1,511 @@
+"use client";
+
+// Tutor-side orchestration for the AI Review + Private Note Box (Step 5).
+//
+// PRIVACY RULE — AI review requests/results and private notes NEVER touch the
+// `room:{id}` Realtime channel and are NEVER written to `shared_notes`. They
+// exist only in the tutor's client state. Only when the tutor clicks
+// "Share to student" is a SharedNote (id, rect, verdict, title, explanation,
+// x, y — NO transcription) inserted into shared_notes and broadcast on
+// `room:{id}` as `shared_note`.
+
+import { useCallback, useEffect, useMemo, useRef, useState } from "react";
+import Board from "@/components/Board";
+import NoteBox from "@/components/NoteBox";
+import type { ReviewResult } from "@/lib/ai"; // type-only import (server module)
+import type { BoardOp, NormalizedRect } from "@/lib/board-types";
+import { isSharedNote } from "@/lib/note-types";
+import type { NoteItem, SharedNote } from "@/lib/note-types";
+import { createClient } from "@/lib/supabase/client";
+
+/** Default floating-note geometry (CSS px for w/h). */
+const NOTE_W = 280;
+const NOTE_H = 220;
+
+/** Place the note near rect, to the right if it fits, else to the left. */
+function notePositionForRect(rect: NormalizedRect): { x: number; y: number } {
+  const rightX = rect.x + rect.w + 0.02;
+  const useRight = rightX <= 0.65;
+  const x = useRight ? rightX : Math.max(0.02, rect.x - 0.3);
+  const y = Math.min(0.65, Math.max(0.02, rect.y));
+  return { x, y };
+}
+
+export default function RoomWorkspace({
+  roomId,
+  userId,
+  isTutor,
+  initialLocked,
+  initialOps,
+  initialSharedNotes,
+}: {
+  roomId: string;
+  userId: string;
+  isTutor: boolean;
+  initialLocked: boolean;
+  initialOps: BoardOp[];
+  initialSharedNotes: SharedNote[];
+}) {
+  const supabase = useMemo(() => createClient(), []);
+
+  // ---- Tutor-only review state (never broadcast, never persisted) ----
+  const [selectedRect, setSelectedRect] = useState<NormalizedRect | null>(null);
+  const [checking, setChecking] = useState(false);
+  const [reviewError, setReviewError] = useState<string | null>(null);
+  const [shareError, setShareError] = useState<string | null>(null);
+  const [vaultNotice, setVaultNotice] = useState<string | null>(null);
+
+  // Stale-response guard: only the newest selection's response is applied.
+  const requestSeqRef = useRef(0);
+  const abortRef = useRef<AbortController | null>(null);
+
+  // ---- Tutor note state (private + shared) ----
+  // Seeded from initialSharedNotes so the tutor also sees previously shared
+  // notes on refresh. Private notes live ONLY here.
+  const [notes, setNotes] = useState<NoteItem[]>(() =>
+    initialSharedNotes.map((sn) => ({
+      id: sn.id,
+      rect: sn.rect,
+      result: {
+        transcription: "",
+        verdict: sn.verdict,
+        title: sn.title,
+        explanation: sn.explanation,
+      },
+      x: sn.x,
+      y: sn.y,
+      w: NOTE_W,
+      h: NOTE_H,
+      minimized: false,
+      shared: true,
+    }))
+  );
+  const [sharingIds, setSharingIds] = useState<Set<string>>(new Set());
+
+  // ---- Student shared-note state ----
+  const [sharedNotes, setSharedNotes] =
+    useState<SharedNote[]>(initialSharedNotes);
+  // Per-note local UI state so students can drag/minimise/resize without
+  // affecting anyone else.
+  const [studentUi, setStudentUi] = useState<
+    Record<
+      string,
+      Partial<{ x: number; y: number; w: number; h: number; minimized: boolean }>
+    >
+  >({});
+
+  // ---- Board channel actions (broadcast owned by Board) ----
+  const channelActionsRef = useRef<{
+    broadcastSharedNote: (note: SharedNote) => void;
+    broadcastSharedNoteDelete: (noteId: string) => void;
+  } | null>(null);
+  const registerChannelActions = useCallback(
+    (actions: {
+      broadcastSharedNote: (note: SharedNote) => void;
+      broadcastSharedNoteDelete: (noteId: string) => void;
+    } | null) => {
+      channelActionsRef.current = actions;
+    },
+    []
+  );
+
+  useEffect(() => {
+    return () => {
+      abortRef.current?.abort();
+    };
+  }, []);
+
+  // ---------- review flow (tutor only) ----------
+
+  const handleReviewSelect = useCallback(
+    (rect: NormalizedRect | null, cropDataUrl?: string | null) => {
+      // Selection dismissed (Escape / Dismiss button / new drag start):
+      // abort any in-flight request and clear tutor-only state.
+      if (!rect) {
+        requestSeqRef.current++;
+        abortRef.current?.abort();
+        abortRef.current = null;
+        setChecking(false);
+        setSelectedRect(null);
+        setReviewError(null);
+        return;
+      }
+
+      // No usable crop (e.g. degenerate rect): keep the selection but skip AI.
+      if (!cropDataUrl) {
+        requestSeqRef.current++;
+        abortRef.current?.abort();
+        abortRef.current = null;
+        setChecking(false);
+        setSelectedRect(rect);
+        setReviewError(null);
+        return;
+      }
+
+      setSelectedRect(rect);
+
+      // New review: invalidate any previous in-flight request.
+      requestSeqRef.current++;
+      abortRef.current?.abort();
+      const seq = requestSeqRef.current;
+      const controller = new AbortController();
+      abortRef.current = controller;
+
+      setChecking(true);
+      setReviewError(null);
+
+      // Extract raw base64 from the data URL (the API strips the prefix
+      // server-side via toDataUrl, but keep the payload lean anyway).
+      const commaIndex = cropDataUrl.indexOf(",");
+      const imageBase64 =
+        commaIndex >= 0 ? cropDataUrl.slice(commaIndex + 1) : cropDataUrl;
+
+      fetch("/api/review", {
+        method: "POST",
+        headers: { "Content-Type": "application/json" },
+        body: JSON.stringify({
+          roomId,
+          imageBase64,
+          mimeType: "image/png",
+        }),
+        signal: controller.signal,
+      })
+        .then(async (res) => {
+          if (seq !== requestSeqRef.current) return; // stale
+          if (!res.ok) {
+            let detail = `Request failed (${res.status})`;
+            try {
+              const body = await res.json();
+              if (body?.error) detail = body.error;
+            } catch {
+              // keep default detail
+            }
+            setReviewError(detail);
+            return;
+          }
+          const result = (await res.json()) as ReviewResult;
+          if (seq !== requestSeqRef.current) return; // stale
+          // PRIVACY: the result goes ONLY into tutor client state as a new
+          // private note — never broadcast, never persisted.
+          const pos = notePositionForRect(rect);
+          const note: NoteItem = {
+            id: crypto.randomUUID(),
+            rect,
+            cropDataUrl,
+            result,
+            x: pos.x,
+            y: pos.y,
+            w: NOTE_W,
+            h: NOTE_H,
+            minimized: false,
+            shared: false,
+          };
+          setNotes((prev) => [...prev, note]);
+        })
+        .catch((err) => {
+          if (seq !== requestSeqRef.current) return; // stale
+          if (err instanceof DOMException && err.name === "AbortError") return;
+          setReviewError("AI review could not be completed. Please try again.");
+        })
+        .finally(() => {
+          if (seq === requestSeqRef.current) {
+            abortRef.current = null;
+            setChecking(false);
+          }
+        });
+    },
+    [roomId]
+  );
+
+  // ---------- shared note helpers (tutor only) ----------
+
+  const buildSharedNote = (note: NoteItem): SharedNote => ({
+    // PRIVACY RULE: ONLY these fields — no transcription, no cropDataUrl,
+    // no mistake_type, no chapter_guess.
+    id: note.id,
+    rect: note.rect,
+    verdict: note.result.verdict,
+    title: note.result.title,
+    explanation: note.result.explanation,
+    x: note.x,
+    y: note.y,
+  });
+
+  const handleShare = useCallback(
+    async (note: NoteItem) => {
+      if (note.shared || sharingIds.has(note.id)) return;
+      setSharingIds((prev) => new Set(prev).add(note.id));
+      setShareError(null);
+      const sharedNote = buildSharedNote(note);
+      const { error } = await supabase.from("shared_notes").insert({
+        id: sharedNote.id,
+        room_id: roomId,
+        data: sharedNote,
+      });
+      setSharingIds((prev) => {
+        const next = new Set(prev);
+        next.delete(note.id);
+        return next;
+      });
+      if (error) {
+        // Insert failed: keep the note private, do NOT broadcast.
+        console.error("RoomWorkspace: failed to insert shared_notes", error);
+        setShareError(
+          "Couldn't share the note. It is still private — please try again."
+        );
+        return;
+      }
+      // Insert succeeded: mark shared and broadcast the SharedNote.
+      setNotes((prev) =>
+        prev.map((n) => (n.id === note.id ? { ...n, shared: true } : n))
+      );
+      channelActionsRef.current?.broadcastSharedNote(sharedNote);
+    },
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+    [roomId, supabase, sharingIds]
+  );
+
+  const handleDismiss = useCallback(
+    async (note: NoteItem) => {
+      setNotes((prev) => prev.filter((n) => n.id !== note.id));
+      if (note.shared) {
+        const { error } = await supabase
+          .from("shared_notes")
+          .delete()
+          .eq("id", note.id);
+        if (error) {
+          console.error(
+            "RoomWorkspace: failed to delete shared_notes",
+            error
+          );
+          setShareError("Couldn't remove the shared note for students.");
+        } else {
+          channelActionsRef.current?.broadcastSharedNoteDelete(note.id);
+        }
+      }
+    },
+    [roomId, supabase]
+  );
+
+  const handleSaveToVault = useCallback((note: NoteItem) => {
+    setVaultNotice("Vault save coming in Step 6");
+    window.setTimeout(() => setVaultNotice(null), 4000);
+  }, []);
+
+  const handleLocalNoteChange = useCallback(
+    (id: string, patch: Partial<Pick<NoteItem, "x" | "y" | "w" | "h" | "minimized">>) => {
+      setNotes((prev) =>
+        prev.map((n) => (n.id === id ? { ...n, ...patch } : n))
+      );
+    },
+    []
+  );
+
+  // ---------- student shared note events ----------
+
+  const handleSharedNote = useCallback((note: SharedNote) => {
+    setSharedNotes((prev) =>
+      prev.some((n) => n.id === note.id) ? prev : [...prev, note]
+    );
+  }, []);
+
+  const handleSharedNoteDelete = useCallback((noteId: string) => {
+    setSharedNotes((prev) => prev.filter((n) => n.id !== noteId));
+    setStudentUi((prev) => {
+      if (!(noteId in prev)) return prev;
+      const next = { ...prev };
+      delete next[noteId];
+      return next;
+    });
+  }, []);
+
+  const handleStudentUiChange = useCallback(
+    (
+      id: string,
+      patch: Partial<{ x: number; y: number; w: number; h: number; minimized: boolean }>
+    ) => {
+      setStudentUi((prev) => ({
+        ...prev,
+        [id]: {
+          ...prev[id],
+          ...patch,
+        },
+      }));
+    },
+    []
+  );
+
+  // ---------- reconnect / tab-visible reload ----------
+
+  const reloadSharedNotes = useCallback(async () => {
+    const { data: rows, error } = await supabase
+      .from("shared_notes")
+      .select("data")
+      .eq("room_id", roomId)
+      .order("created_at", { ascending: true });
+    if (error) {
+      console.error("RoomWorkspace: failed to reload shared_notes", error);
+      return;
+    }
+    const loaded = (rows ?? [])
+      .map((row) => row.data as unknown)
+      .filter(isSharedNote);
+    if (isTutor) {
+      // Merge: keep the tutor's local unshared private notes; shared notes
+      // come from the DB (source of truth).
+      setNotes((prev) => {
+        const loadedIds = new Set(loaded.map((n) => n.id));
+        const privates = prev.filter((n) => !n.shared && !loadedIds.has(n.id));
+        return [
+          ...privates,
+          ...loaded.map<NoteItem>((sn) => {
+            const existing = prev.find((n) => n.id === sn.id);
+            return {
+              id: sn.id,
+              rect: sn.rect,
+              result: existing?.result ?? {
+                transcription: "",
+                verdict: sn.verdict,
+                title: sn.title,
+                explanation: sn.explanation,
+              },
+              x: existing?.x ?? sn.x,
+              y: existing?.y ?? sn.y,
+              w: existing?.w ?? NOTE_W,
+              h: existing?.h ?? NOTE_H,
+              minimized: existing?.minimized ?? false,
+              shared: true,
+            };
+          }),
+        ];
+      });
+    } else {
+      setSharedNotes(loaded);
+    }
+  }, [roomId, supabase, isTutor]);
+
+  const handleChannelReconnect = useCallback(() => {
+    void reloadSharedNotes();
+  }, [reloadSharedNotes]);
+
+  // ---------- render ----------
+
+  const studentNoteItems: NoteItem[] = sharedNotes.map((sn) => {
+    const ui = studentUi[sn.id];
+    return {
+      id: sn.id,
+      rect: sn.rect,
+      result: {
+        transcription: "",
+        verdict: sn.verdict,
+        title: sn.title,
+        explanation: sn.explanation,
+      },
+      x: ui?.x ?? sn.x,
+      y: ui?.y ?? sn.y,
+      w: ui?.w ?? NOTE_W,
+      h: ui?.h ?? NOTE_H,
+      minimized: ui?.minimized ?? false,
+      shared: true,
+    };
+  });
+
+  const ringItems = isTutor ? notes : studentNoteItems;
+
+  return (
+    <div className="w-full max-w-5xl">
+      {/* Tutor-only reminder (never rendered for students). */}
+      {isTutor && (
+        <p className="mb-2 border border-yellow-400 bg-yellow-50 px-2 py-1 text-xs text-yellow-800">
+          Don&apos;t screen-share this tab.
+        </p>
+      )}
+
+      {reviewError && (
+        <p className="mb-2 border border-red-500 bg-red-50 px-2 py-1 text-sm text-red-700">
+          {reviewError}
+        </p>
+      )}
+      {shareError && (
+        <p className="mb-2 border border-red-500 bg-red-50 px-2 py-1 text-sm text-red-700">
+          {shareError}
+        </p>
+      )}
+      {vaultNotice && (
+        <p className="mb-2 border border-gray-400 bg-gray-50 px-2 py-1 text-xs text-gray-700">
+          {vaultNotice}
+        </p>
+      )}
+
+      <Board
+        roomId={roomId}
+        userId={userId}
+        isTutor={isTutor}
+        initialLocked={initialLocked}
+        initialOps={initialOps}
+        onReviewSelect={isTutor ? handleReviewSelect : undefined}
+        checkingRect={isTutor && checking ? selectedRect : null}
+        onSharedNote={isTutor ? undefined : handleSharedNote}
+        onSharedNoteDelete={isTutor ? undefined : handleSharedNoteDelete}
+        onChannelReconnect={handleChannelReconnect}
+        registerChannelActions={
+          isTutor ? registerChannelActions : undefined
+        }
+      >
+        {/* Board rings: dashed for private, solid for shared. Clicking a ring
+            reopens/expands its note if minimised. */}
+        {ringItems.map((item) => (
+          <button
+            key={`ring-${item.id}`}
+            type="button"
+            tabIndex={item.minimized ? 0 : -1}
+            aria-label={`Highlight: ${item.result.title}`}
+            className={`absolute z-10 rounded-md border-2 ${
+              item.minimized
+                ? "pointer-events-auto cursor-pointer"
+                : "pointer-events-none"
+            } ${
+              item.shared
+                ? "border-blue-600 border-solid"
+                : "border-gray-500 border-dashed"
+            }`}
+            style={{
+              left: `${item.rect.x * 100}%`,
+              top: `${item.rect.y * 100}%`,
+              width: `${item.rect.w * 100}%`,
+              height: `${item.rect.h * 100}%`,
+              background: item.shared
+                ? "rgba(37, 99, 235, 0.06)"
+                : "rgba(107, 114, 128, 0.06)",
+            }}
+            onClick={(e) => {
+              e.stopPropagation();
+              if (isTutor) {
+                handleLocalNoteChange(item.id, { minimized: false });
+              } else {
+                handleStudentUiChange(item.id, { minimized: false });
+              }
+            }}
+          />
+        ))}
+
+        {/* Floating note boxes. Tutor: notes state; Student: shared-only. */}
+        {(isTutor ? notes : studentNoteItems).map((item) => (
+          <NoteBox
+            key={item.id}
+            note={item}
+            isTutor={isTutor}
+            shared={item.shared}
+            sharing={sharingIds.has(item.id)}
+            onDismiss={handleDismiss}
+            onShare={handleShare}
+            onSaveToVault={handleSaveToVault}
+            onLocalChange={
+              isTutor ? handleLocalNoteChange : handleStudentUiChange
+            }
+          />
+        ))}
+      </Board>
+    </div>
+  );
+}
