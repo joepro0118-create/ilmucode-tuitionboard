@@ -171,6 +171,8 @@ export default function NoteBox({
   function handleTitlePointerDown(e: React.PointerEvent<HTMLDivElement>) {
     stop(e);
     if (e.button !== 0) return;
+    const target = e.target as HTMLElement | null;
+    if (target?.closest("button, input, textarea, select, option, a")) return;
     e.currentTarget.setPointerCapture(e.pointerId);
     dragRef.current = {
       pointerId: e.pointerId,
@@ -245,16 +247,19 @@ export default function NoteBox({
 
   return (
     <div
-      className={`pointer-events-auto absolute z-20 flex flex-col overflow-hidden text-sm text-[#2D241E] ${containerClass}`}
+      className={`pointer-events-auto absolute z-20 flex flex-col overflow-hidden text-sm text-[#2D241E] select-none ${
+        dragging ? "cursor-grabbing" : "cursor-grab"
+      } ${containerClass}`}
       style={{
         left: screenX,
         top: screenY,
         width: minimized ? "auto" : note.w,
         height: minimized ? "auto" : vaultOpen ? Math.max(note.h, 360) : note.h,
       }}
-      onPointerDown={stop}
-      onPointerMove={stop}
-      onPointerUp={stop}
+      onPointerDown={handleTitlePointerDown}
+      onPointerMove={handleTitlePointerMove}
+      onPointerUp={handleTitlePointerUp}
+      onPointerCancel={handleTitlePointerUp}
       onClick={stop}
       onWheel={stop}
       onContextMenu={(e) => e.preventDefault()}
@@ -262,7 +267,7 @@ export default function NoteBox({
       aria-label={sharedStyle ? "Shared note" : "Private note"}
     >
       {/* Top status bar */}
-      <div className="flex items-center justify-between gap-2 px-3.5 pt-2.5 pb-1 text-[11px]">
+      <div className="flex touch-none items-center justify-between gap-2 px-3.5 pt-2.5 pb-1 text-[11px]">
         {sharedStyle ? (
           <span className="inline-flex items-center rounded-full bg-[#E5F2E8] px-2.5 py-0.5 text-[11px] font-bold text-[#2F6842]">
             Shared
@@ -307,16 +312,10 @@ export default function NoteBox({
         </div>
       </div>
 
-      {/* Title bar (drag handle) */}
+      {/* Title bar */}
       <div
         ref={titleBarRef}
-        className={`flex items-center gap-2 px-3.5 pb-2 pt-0.5 select-none ${
-          dragging ? "cursor-grabbing" : "cursor-grab"
-        }`}
-        onPointerDown={handleTitlePointerDown}
-        onPointerMove={handleTitlePointerMove}
-        onPointerUp={handleTitlePointerUp}
-        onPointerCancel={handleTitlePointerUp}
+        className="flex touch-none items-center gap-2 px-3.5 pb-2 pt-0.5"
       >
         <span className="min-w-0 flex-1 truncate text-[15px] font-extrabold text-[#2D241E]">
           {note.result.title}
