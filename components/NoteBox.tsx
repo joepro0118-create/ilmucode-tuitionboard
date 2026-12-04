@@ -11,6 +11,8 @@
 
 import { useEffect, useRef, useState } from "react";
 import type { ReviewVerdict } from "@/lib/ai"; // type-only (server module)
+import { DEFAULT_CAMERA, worldToScreen } from "@/lib/board-types";
+import type { Camera } from "@/lib/board-types";
 import { getChapters } from "@/lib/chapters";
 import type { NoteItem, RoomStudent } from "@/lib/note-types";
 
@@ -53,6 +55,7 @@ function EyeSlashIcon() {
 
 export interface NoteBoxProps {
   note: NoteItem;
+  camera?: Camera;
   isTutor: boolean;
   /** Tutor: note not yet shared. Student: always treated as shared. */
   shared: boolean;
@@ -77,6 +80,7 @@ export interface NoteBoxProps {
 
 export default function NoteBox({
   note,
+  camera = DEFAULT_CAMERA,
   isTutor,
   shared,
   sharing,
@@ -182,14 +186,9 @@ export default function NoteBox({
     stop(e);
     const drag = dragRef.current;
     if (!drag || drag.pointerId !== e.pointerId) return;
-    const board = titleBarRef.current?.closest<HTMLElement>(".board-overlay");
-    const boardW = board?.clientWidth ?? 0;
-    const boardH = board?.clientHeight ?? 0;
-    const dx = boardW > 0 ? (e.clientX - drag.startX) / boardW : 0;
-    const dy = boardH > 0 ? (e.clientY - drag.startY) / boardH : 0;
-    const x = Math.min(0.9, Math.max(0, drag.noteX + dx));
-    const y = Math.min(0.9, Math.max(0, drag.noteY + dy));
-    onLocalChange(note.id, { x, y });
+    const dx = (e.clientX - drag.startX) / camera.zoom;
+    const dy = (e.clientY - drag.startY) / camera.zoom;
+    onLocalChange(note.id, { x: drag.noteX + dx, y: drag.noteY + dy });
   }
 
   function handleTitlePointerUp(e: React.PointerEvent<HTMLDivElement>) {
@@ -242,12 +241,14 @@ export default function NoteBox({
     ? "rounded-2xl border-2 border-solid border-[#7FA488] bg-[#FFFDF9] shadow-[0_8px_28px_rgba(65,95,72,0.12)]"
     : "rounded-2xl border-2 border-dashed border-[#E0A070] bg-[#FFF1E3] shadow-[0_8px_28px_rgba(140,80,35,0.12)]";
 
+  const [screenX, screenY] = worldToScreen(note.x, note.y, camera);
+
   return (
     <div
       className={`pointer-events-auto absolute z-20 flex flex-col overflow-hidden text-sm text-[#2D241E] ${containerClass}`}
       style={{
-        left: `${Math.min(0.9, Math.max(0, note.x)) * 100}%`,
-        top: `${Math.min(0.9, Math.max(0, note.y)) * 100}%`,
+        left: screenX,
+        top: screenY,
         width: minimized ? "auto" : note.w,
         height: minimized ? "auto" : vaultOpen ? Math.max(note.h, 360) : note.h,
       }}
@@ -255,6 +256,7 @@ export default function NoteBox({
       onPointerMove={stop}
       onPointerUp={stop}
       onClick={stop}
+      onWheel={stop}
       onContextMenu={(e) => e.preventDefault()}
       role="article"
       aria-label={sharedStyle ? "Shared note" : "Private note"}

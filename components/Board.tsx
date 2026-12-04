@@ -5,7 +5,7 @@
 // the tutor presses Share. This component only ever broadcasts drawing data
 // (stroke_progress, stroke_end, undo, clear, lock) and the EXPLICITLY shared
 // note events `shared_note` / `shared_note_delete` — which carry only the
-// SharedNote subset ({ id, rect, verdict, title, explanation, x, y }), never
+// SharedNote subset ({ v, id, rect, verdict, title, explanation, x, y }), never
 // transcription, cropDataUrl, or raw /api/review results.
 
 import { useCallback, useEffect, useMemo, useRef, useState } from "react";
@@ -15,22 +15,32 @@ import { createClient } from "@/lib/supabase/client";
 import CopyLinkButton from "@/components/CopyLinkButton";
 import LogoutButton from "@/components/LogoutButton";
 import {
+  DEFAULT_CAMERA,
   ERASER_WIDTH,
+  MAX_ZOOM,
+  MIN_ZOOM,
   PEN_COLORS,
   PEN_WIDTHS,
   applyOps,
   isBoardOp,
   isStroke,
+  screenToWorld,
+  worldToScreen,
 } from "@/lib/board-types";
-import type { BoardOp, NormalizedRect, Stroke } from "@/lib/board-types";
+import type { BoardOp, Camera, Stroke, WorldRect } from "@/lib/board-types";
 import { isSharedNote } from "@/lib/note-types";
 import type { SharedNote } from "@/lib/note-types";
 
-type Tool = "pen" | "eraser" | "select";
+type Tool = "pen" | "eraser" | "hand" | "select";
 
 const PROGRESS_THROTTLE_MS = 40;
-const ERASER_COLOR = "#ffffff"; // white so Step 4 PNG crops stay opaque
-const MIN_SELECTION_SIZE = 0.01; // ignore tiny accidental clicks
+const ERASER_COLOR = "#ffffff"; // white on offscreen PNG crops
+const MIN_SELECTION_SCREEN_PX = 12; // ignore tiny accidental clicks
+const CROP_MAX_SIDE = 1024; // longest side of exported PNG crop
+
+function clampZoom(z: number): number {
+  return Math.min(MAX_ZOOM, Math.max(MIN_ZOOM, z));
+}
 
 function newId(): string {
   if (typeof crypto !== "undefined" && "randomUUID" in crypto) {
@@ -39,11 +49,46 @@ function newId(): string {
   return `s-${Date.now()}-${Math.random().toString(36).slice(2, 10)}`;
 }
 
-function drawStroke(
+interface Bounds {
+  minX: number;
+  minY: number;
+  maxX: number;
+  maxY: number;
+}
+
+function getStrokeBounds(stroke: Stroke): Bounds | null {
+  if (stroke.points.length === 0) return null;
+  let minX = Infinity;
+  let minY = Infinity;
+  let maxX = -Infinity;
+  let maxY = -Infinity;
+  for (const [x, y] of stroke.points) {
+    if (x < minX) minX = x;
+    if (y < minY) minY = y;
+    if (x > maxX) maxX = x;
+    if (y > maxY) maxY = y;
+  }
+  const pad = stroke.width / 2 + 2;
+  return {
+    minX: minX - pad,
+    minY: minY - pad,
+    maxX: maxX + pad,
+    maxY: maxY + pad,
+  };
+}
+
+function boundsIntersect(a: Bounds, b: Bounds): boolean {
+  return !(
+    a.maxX < b.minX ||
+    a.minX > b.maxX ||
+    a.maxY < b.minY ||
+    a.minY > b.maxY
+  );
+}
+
+function drawStrokeWorld(
   ctx: CanvasRenderingContext2D,
   stroke: Stroke,
-  wCss: number,
-  hCss: number,
   isOffscreenWhite = false
 ) {
   if (stroke.points.length === 0) return;
@@ -57,81 +102,65 @@ function drawStroke(
     ctx.strokeStyle = stroke.tool === "eraser" ? ERASER_COLOR : stroke.color;
     ctx.fillStyle = stroke.tool === "eraser" ? ERASER_COLOR : stroke.color;
   }
-  ctx.lineWidth = Math.max(1, stroke.width * wCss);
+  ctx.lineWidth = Math.max(0.5, stroke.width);
   ctx.lineJoin = "round";
   ctx.lineCap = "round";
   if (stroke.points.length === 1) {
-    // Single tap: draw a dot.
     const [x, y] = stroke.points[0];
     ctx.beginPath();
-    ctx.arc(x * wCss, y * hCss, ctx.lineWidth / 2, 0, Math.PI * 2);
+    ctx.arc(x, y, ctx.lineWidth / 2, 0, Math.PI * 2);
     ctx.fill();
     ctx.restore();
     return;
   }
   ctx.beginPath();
   const [x0, y0] = stroke.points[0];
-  ctx.moveTo(x0 * wCss, y0 * hCss);
+  ctx.moveTo(x0, y0);
   for (let i = 1; i < stroke.points.length; i++) {
     const [x, y] = stroke.points[i];
-    ctx.lineTo(x * wCss, y * hCss);
+    ctx.lineTo(x, y);
   }
   ctx.stroke();
   ctx.restore();
 }
 
-function drawSelection(
+function drawSelectionWorld(
   ctx: CanvasRenderingContext2D,
-  rect: NormalizedRect,
-  wCss: number,
-  hCss: number
+  rect: WorldRect,
+  zoom: number
 ) {
   ctx.save();
   ctx.strokeStyle = "#B5532F";
-  ctx.lineWidth = 2;
-  ctx.setLineDash([6, 4]);
+  ctx.lineWidth = 2 / zoom;
+  ctx.setLineDash([6 / zoom, 4 / zoom]);
   ctx.fillStyle = "rgba(181, 83, 47, 0.08)";
-  const x = rect.x * wCss;
-  const y = rect.y * hCss;
-  const w = rect.w * wCss;
-  const h = rect.h * hCss;
   if (typeof ctx.roundRect === "function") {
     ctx.beginPath();
-    ctx.roundRect(x, y, w, h, 8);
+    ctx.roundRect(rect.x, rect.y, rect.w, rect.h, 8 / zoom);
     ctx.fill();
     ctx.stroke();
   } else {
-    ctx.fillRect(x, y, w, h);
-    ctx.strokeRect(x, y, w, h);
+    ctx.fillRect(rect.x, rect.y, rect.w, rect.h);
+    ctx.strokeRect(rect.x, rect.y, rect.w, rect.h);
   }
   ctx.restore();
 }
 
-const CROP_MAX_WIDTH = 1024; // cap exported PNG width (aspect preserved)
-
 /**
  * Render ONLY the white background + finalized strokes (no dashed selection
- * rectangle, no remote drafts) onto an offscreen canvas, cropped to `rect`
- * with the PNG width capped at CROP_MAX_WIDTH px. Returns a PNG data URL
- * (or null if the canvas/crop is unusable).
+ * rectangle, no remote drafts) onto an offscreen canvas, cropped to the world
+ * `rect`, scaled so the longest side is at most 1024px.
  */
 function cropSelectionToDataUrl(
-  canvas: HTMLCanvasElement,
   strokes: Stroke[],
-  rect: NormalizedRect
+  rect: WorldRect
 ): string | null {
-  const wCss = canvas.clientWidth;
-  const hCss = canvas.clientHeight;
-  if (wCss === 0 || hCss === 0) return null;
+  if (rect.w < 1 || rect.h < 1) return null;
 
-  // Crop size in device pixels (the canvas backing store resolution).
-  const cropW = rect.w * canvas.width;
-  const cropH = rect.h * canvas.height;
-  if (cropW < 1 || cropH < 1) return null;
-
-  const scale = Math.min(1, CROP_MAX_WIDTH / cropW);
-  const outW = Math.max(1, Math.round(cropW * scale));
-  const outH = Math.max(1, Math.round(cropH * scale));
+  const maxSide = Math.max(rect.w, rect.h);
+  const scale = Math.min(2, CROP_MAX_SIDE / maxSide);
+  const outW = Math.max(1, Math.min(CROP_MAX_SIDE, Math.round(rect.w * scale)));
+  const outH = Math.max(1, Math.min(CROP_MAX_SIDE, Math.round(rect.h * scale)));
 
   const off = document.createElement("canvas");
   off.width = outW;
@@ -139,17 +168,26 @@ function cropSelectionToDataUrl(
   const ctx = off.getContext("2d");
   if (!ctx) return null;
 
-  // Opaque white background (eraser strokes are white too).
+  // Opaque white background (eraser strokes draw white here).
   ctx.fillStyle = "#ffffff";
   ctx.fillRect(0, 0, outW, outH);
 
-  // Transform so drawStroke's (x*wCss, y*hCss) output maps the crop region
-  // [rect.x*wCss .. (rect.x+rect.w)*wCss] onto [0..outW] (same for y).
-  // Line widths scale proportionally with the same factor.
-  const sx = outW / (rect.w * wCss);
-  const sy = outH / (rect.h * hCss);
-  ctx.setTransform(sx, 0, 0, sy, -rect.x * wCss * sx, -rect.y * hCss * sy);
-  for (const s of strokes) drawStroke(ctx, s, wCss, hCss, true);
+  const sx = outW / rect.w;
+  const sy = outH / rect.h;
+  ctx.setTransform(sx, 0, 0, sy, -rect.x * sx, -rect.y * sy);
+
+  const cropBounds: Bounds = {
+    minX: rect.x,
+    minY: rect.y,
+    maxX: rect.x + rect.w,
+    maxY: rect.y + rect.h,
+  };
+  for (const s of strokes) {
+    const b = getStrokeBounds(s);
+    if (b && boundsIntersect(b, cropBounds)) {
+      drawStrokeWorld(ctx, s, true);
+    }
+  }
   ctx.setTransform(1, 0, 0, 1, 0, 0);
 
   return off.toDataURL("image/png");
@@ -185,14 +223,13 @@ export default function Board({
   studentCount?: number;
   statusBanners?: React.ReactNode;
   onReviewSelect?: (
-    rect: NormalizedRect | null,
+    rect: WorldRect | null,
     cropDataUrl?: string | null
   ) => void;
-  /** Rect currently being AI-checked; shows a non-blocking "Checking..." badge. */
-  checkingRect?: NormalizedRect | null;
-  /** Rendered inside the board's `relative` overlay: rings + floating
-      NoteBoxes share the exact same % coordinate space as the canvas. */
-  children?: React.ReactNode;
+  /** World rect currently being AI-checked; shows a non-blocking "Checking..." badge. */
+  checkingRect?: WorldRect | null;
+  /** Render prop receiving the current local camera for rings + floating NoteBoxes. */
+  children?: (camera: Camera) => React.ReactNode;
   /** A shared note arrived on room:{id} (validated with isSharedNote). */
   onSharedNote?: (note: SharedNote) => void;
   /** A shared note was deleted on room:{id} (id validated as string). */
@@ -208,15 +245,23 @@ export default function Board({
 }) {
   const supabase = useMemo(() => createClient(), []);
 
+  const bgRef = useRef<HTMLDivElement | null>(null);
   const canvasRef = useRef<HTMLCanvasElement | null>(null);
+
+  // Local camera (NEVER synced). Updated immediately in ref, flushed to React
+  // state inside requestAnimationFrame so canvas + rings + NoteBoxes stay in lockstep.
+  const cameraRef = useRef<Camera>({ ...DEFAULT_CAMERA });
+  const cameraDirtyRef = useRef(false);
+  const rafIdRef = useRef<number | null>(null);
+
   // Drawing data lives in refs (not state) so drawing never triggers re-renders.
   const strokesRef = useRef<Stroke[]>(applyOps(initialOps));
   const redoStackRef = useRef<Stroke[]>([]);
   const remoteDraftsRef = useRef<Map<string, Stroke>>(new Map());
   const currentStrokeRef = useRef<Stroke | null>(null);
   const dragStartRef = useRef<[number, number] | null>(null);
-  const dragRectRef = useRef<NormalizedRect | null>(null);
-  const selectionRef = useRef<NormalizedRect | null>(null);
+  const dragRectRef = useRef<WorldRect | null>(null);
+  const selectionRef = useRef<WorldRect | null>(null);
   const channelRef = useRef<RealtimeChannel | null>(null);
   const pendingStrokeIdsRef = useRef<Set<string>>(new Set());
   const subscribedOnceRef = useRef(false);
@@ -225,12 +270,34 @@ export default function Board({
     null
   );
 
+  // Pan & touch pinch tracking.
+  const spaceHeldRef = useRef(false);
+  const panRef = useRef<{
+    pointerId: number;
+    startX: number;
+    startY: number;
+    startCamX: number;
+    startCamY: number;
+  } | null>(null);
+  const activePointersRef = useRef<Map<number, { x: number; y: number }>>(
+    new Map()
+  );
+  const pinchRef = useRef<{
+    dist: number;
+    midX: number;
+    midY: number;
+    startCam: Camera;
+  } | null>(null);
+
+  const [camera, setCamera] = useState<Camera>(DEFAULT_CAMERA);
   const [tool, setTool] = useState<Tool>("pen");
   const [penColor, setPenColor] = useState<string>(PEN_COLORS[0]);
   const [penWidth, setPenWidth] = useState<number>(PEN_WIDTHS.thin);
   const [locked, setLocked] = useState<boolean>(initialLocked);
-  const [selection, setSelection] = useState<NormalizedRect | null>(null);
+  const [selection, setSelection] = useState<WorldRect | null>(null);
   const [persistError, setPersistError] = useState<string | null>(null);
+  const [spaceHeld, setSpaceHeld] = useState<boolean>(false);
+  const [isPanning, setIsPanning] = useState<boolean>(false);
   const [canUndo, setCanUndo] = useState<boolean>(() =>
     strokesRef.current.some((s) => s.authorId === userId)
   );
@@ -241,9 +308,9 @@ export default function Board({
     setCanRedo(redoStackRef.current.length > 0);
   }, [userId]);
 
-  // ---------- drawing ----------
+  // ---------- drawing (requestAnimationFrame) ----------
 
-  const drawAll = useCallback(() => {
+  const drawImmediate = useCallback(() => {
     const canvas = canvasRef.current;
     if (!canvas) return;
     const ctx = canvas.getContext("2d");
@@ -251,7 +318,8 @@ export default function Board({
     const wCss = canvas.clientWidth;
     const hCss = canvas.clientHeight;
     if (wCss === 0 || hCss === 0) return;
-    // DPR scaling: phone and laptop show identical drawings without distortion.
+
+    const cam = cameraRef.current;
     const dpr = window.devicePixelRatio || 1;
     const targetW = Math.round(wCss * dpr);
     const targetH = Math.round(hCss * dpr);
@@ -259,29 +327,135 @@ export default function Board({
       canvas.width = targetW;
       canvas.height = targetH;
     }
-    ctx.setTransform(dpr, 0, 0, dpr, 0, 0);
-    // Transparent canvas so the warm cream dotted background shows through
-    // and destination-out eraser never paints white streaks.
-    ctx.clearRect(0, 0, wCss, hCss);
-    for (const s of strokesRef.current) drawStroke(ctx, s, wCss, hCss);
+
+    // Move dotted background in lockstep with the camera.
+    if (bgRef.current) {
+      const step = 24 * cam.zoom;
+      const offsetX = (((-cam.x * cam.zoom) % step) + step) % step;
+      const offsetY = (((-cam.y * cam.zoom) % step) + step) % step;
+      const dotR = Math.max(0.75, Math.min(2.2, 1.25 * cam.zoom));
+      bgRef.current.style.backgroundImage = `radial-gradient(#DFD3C3 ${dotR}px, transparent ${dotR}px)`;
+      bgRef.current.style.backgroundSize = `${step}px ${step}px`;
+      bgRef.current.style.backgroundPosition = `${offsetX}px ${offsetY}px`;
+    }
+
+    ctx.setTransform(1, 0, 0, 1, 0, 0);
+    ctx.clearRect(0, 0, canvas.width, canvas.height);
+
+    // Camera transform: world -> device pixels.
+    ctx.setTransform(
+      dpr * cam.zoom,
+      0,
+      0,
+      dpr * cam.zoom,
+      -cam.x * cam.zoom * dpr,
+      -cam.y * cam.zoom * dpr
+    );
+
+    // Viewport culling bounds in world coordinates.
+    const viewBounds: Bounds = {
+      minX: cam.x,
+      minY: cam.y,
+      maxX: cam.x + wCss / cam.zoom,
+      maxY: cam.y + hCss / cam.zoom,
+    };
+
+    for (const s of strokesRef.current) {
+      const b = getStrokeBounds(s);
+      if (b && boundsIntersect(b, viewBounds)) {
+        drawStrokeWorld(ctx, s);
+      }
+    }
     for (const s of remoteDraftsRef.current.values()) {
-      drawStroke(ctx, s, wCss, hCss);
+      const b = getStrokeBounds(s);
+      if (b && boundsIntersect(b, viewBounds)) {
+        drawStrokeWorld(ctx, s);
+      }
     }
     const current = currentStrokeRef.current;
-    if (current) drawStroke(ctx, current, wCss, hCss);
+    if (current) {
+      drawStrokeWorld(ctx, current);
+    }
     const rect = dragRectRef.current ?? selectionRef.current;
-    if (rect) drawSelection(ctx, rect, wCss, hCss);
+    if (rect) {
+      drawSelectionWorld(ctx, rect, cam.zoom);
+    }
   }, []);
 
-  // Initial draw + resize handling.
+  const scheduleDraw = useCallback(() => {
+    if (rafIdRef.current !== null) return;
+    rafIdRef.current = window.requestAnimationFrame(() => {
+      rafIdRef.current = null;
+      drawImmediate();
+      if (cameraDirtyRef.current) {
+        cameraDirtyRef.current = false;
+        setCamera({ ...cameraRef.current });
+      }
+    });
+  }, [drawImmediate]);
+
+  const updateCamera = useCallback(
+    (next: Camera) => {
+      cameraRef.current = {
+        x: next.x,
+        y: next.y,
+        zoom: clampZoom(next.zoom),
+      };
+      cameraDirtyRef.current = true;
+      scheduleDraw();
+    },
+    [scheduleDraw]
+  );
+
+  // Initial draw + resize handling + RAF cleanup.
   useEffect(() => {
-    drawAll();
+    scheduleDraw();
     const canvas = canvasRef.current;
     if (!canvas) return;
-    const ro = new ResizeObserver(() => drawAll());
+    const ro = new ResizeObserver(() => scheduleDraw());
     ro.observe(canvas);
-    return () => ro.disconnect();
-  }, [drawAll]);
+    return () => {
+      ro.disconnect();
+      if (rafIdRef.current !== null) {
+        cancelAnimationFrame(rafIdRef.current);
+        rafIdRef.current = null;
+      }
+    };
+  }, [scheduleDraw]);
+
+  // ---------- wheel pan & Ctrl/Cmd+wheel zoom ----------
+
+  useEffect(() => {
+    const canvas = canvasRef.current;
+    if (!canvas) return;
+
+    function onWheel(e: WheelEvent) {
+      e.preventDefault();
+      const cam = cameraRef.current;
+      if (e.ctrlKey || e.metaKey) {
+        const rect = canvas!.getBoundingClientRect();
+        const sx = e.clientX - rect.left;
+        const sy = e.clientY - rect.top;
+        const factor = Math.exp(-e.deltaY * 0.0025);
+        const nextZoom = clampZoom(cam.zoom * factor);
+        const [wx, wy] = screenToWorld(sx, sy, cam);
+        updateCamera({
+          x: wx - sx / nextZoom,
+          y: wy - sy / nextZoom,
+          zoom: nextZoom,
+        });
+      } else {
+        updateCamera({
+          x: cam.x + e.deltaX / cam.zoom,
+          y: cam.y + e.deltaY / cam.zoom,
+          zoom: cam.zoom,
+        });
+      }
+    }
+
+    canvas.addEventListener("wheel", onWheel, { passive: false });
+    return () => canvas.removeEventListener("wheel", onWheel);
+  }, [updateCamera]);
 
   // ---------- persistence ----------
 
@@ -336,6 +510,11 @@ export default function Board({
 
   // ---------- reload (late join / refresh / reconnect / tab visible) ----------
 
+  const onChannelReconnectRef = useRef(onChannelReconnect);
+  useEffect(() => {
+    onChannelReconnectRef.current = onChannelReconnect;
+  }, [onChannelReconnect]);
+
   const reloadBoard = useCallback(async () => {
     // Notify the parent so it also reloads shared_notes on reconnect.
     onChannelReconnectRef.current?.();
@@ -359,7 +538,7 @@ export default function Board({
     );
     strokesRef.current = [...reloaded, ...preserved];
     syncUndoRedoState();
-    drawAll();
+    scheduleDraw();
     const { data: room, error: roomError } = await supabase
       .from("rooms")
       .select("locked")
@@ -370,19 +549,10 @@ export default function Board({
       return;
     }
     if (room) setLocked(room.locked);
-  }, [roomId, supabase, drawAll, syncUndoRedoState]);
-
-  // Latest-callback refs so reloadBoard / the channel effect stay stable
-  // across parent re-renders (and don't resubscribe the channel).
-  const onChannelReconnectRef = useRef(onChannelReconnect);
-  useEffect(() => {
-    onChannelReconnectRef.current = onChannelReconnect;
-  }, [onChannelReconnect]);
+  }, [roomId, supabase, scheduleDraw, syncUndoRedoState]);
 
   // ---------- realtime channel ----------
 
-  // Latest-callback refs for shared-note events (kept out of the channel
-  // effect's deps so it never resubscribes on parent re-renders).
   const onSharedNoteRef = useRef(onSharedNote);
   const onSharedNoteDeleteRef = useRef(onSharedNoteDelete);
   useEffect(() => {
@@ -401,17 +571,16 @@ export default function Board({
         const stroke = msg.payload?.stroke;
         if (!isStroke(stroke)) return;
         remoteDraftsRef.current.set(stroke.id, stroke);
-        drawAll();
+        scheduleDraw();
       })
       .on("broadcast", { event: "stroke_end" }, (msg) => {
         const stroke = msg.payload?.stroke;
         if (!isStroke(stroke)) return;
         remoteDraftsRef.current.delete(stroke.id);
-        // Append only if not already present (no duplicates).
         if (!strokesRef.current.some((s) => s.id === stroke.id)) {
           strokesRef.current = [...strokesRef.current, stroke];
         }
-        drawAll();
+        scheduleDraw();
       })
       .on("broadcast", { event: "undo" }, (msg) => {
         const strokeId = msg.payload?.strokeId;
@@ -419,14 +588,14 @@ export default function Board({
         strokesRef.current = strokesRef.current.filter(
           (s) => s.id !== strokeId
         );
-        drawAll();
+        scheduleDraw();
       })
       .on("broadcast", { event: "clear" }, () => {
         strokesRef.current = [];
         redoStackRef.current = [];
         remoteDraftsRef.current.clear();
         syncUndoRedoState();
-        drawAll();
+        scheduleDraw();
       })
       .on("broadcast", { event: "lock" }, (msg) => {
         if (typeof msg.payload?.locked === "boolean") {
@@ -447,8 +616,6 @@ export default function Board({
       })
       .subscribe((status) => {
         if (status === "SUBSCRIBED") {
-          // First subscribe: board was loaded server-side via initialOps.
-          // Re-subscribe (reconnect): resync everything from the DB.
           if (subscribedOnceRef.current) {
             void reloadBoard();
           } else {
@@ -459,8 +626,6 @@ export default function Board({
         }
       });
 
-    // Expose shared-note broadcasting to the parent (tutor only usage, but
-    // the channel is the single broadcast owner).
     registerChannelActions?.({
       broadcastSharedNote: (note: SharedNote) => {
         channelRef.current?.send({
@@ -483,10 +648,8 @@ export default function Board({
       void channel.unsubscribe();
       channelRef.current = null;
     };
-    // registerChannelActions is a stable parent callback (stored in a ref
-    // there); excluded from deps to avoid channel resubscription churn.
     // eslint-disable-next-line react-hooks/exhaustive-deps
-  }, [roomId, supabase, drawAll, reloadBoard]);
+  }, [roomId, supabase, scheduleDraw, reloadBoard, syncUndoRedoState]);
 
   // Resync when the tab becomes visible again.
   useEffect(() => {
@@ -503,16 +666,11 @@ export default function Board({
 
   // ---------- pointer helpers ----------
 
-  function getPos(e: React.PointerEvent<HTMLCanvasElement>): [number, number] {
+  function getScreenPos(e: React.PointerEvent<HTMLCanvasElement>): [number, number] {
     const canvas = canvasRef.current;
     if (!canvas) return [0, 0];
     const rect = canvas.getBoundingClientRect();
-    const x = rect.width === 0 ? 0 : (e.clientX - rect.left) / rect.width;
-    const y = rect.height === 0 ? 0 : (e.clientY - rect.top) / rect.height;
-    return [
-      Math.min(1, Math.max(0, x)),
-      Math.min(1, Math.max(0, y)),
-    ];
+    return [e.clientX - rect.left, e.clientY - rect.top];
   }
 
   function maybeBroadcastProgress(stroke: Stroke) {
@@ -531,24 +689,21 @@ export default function Board({
     selectionRef.current = null;
     setSelection(null);
     onReviewSelect?.(null);
-    drawAll();
+    scheduleDraw();
   }
 
   function finishSelectionDrag() {
     const rect = dragRectRef.current;
     dragStartRef.current = null;
     dragRectRef.current = null;
-    if (rect && Math.max(rect.w, rect.h) >= MIN_SELECTION_SIZE) {
+    const minWorld = MIN_SELECTION_SCREEN_PX / cameraRef.current.zoom;
+    if (rect && Math.max(rect.w, rect.h) >= minWorld) {
       selectionRef.current = rect;
       setSelection(rect);
-      // Crop from the finalized strokes only (no selection rectangle).
-      const canvas = canvasRef.current;
-      const cropDataUrl = canvas
-        ? cropSelectionToDataUrl(canvas, strokesRef.current, rect)
-        : null;
+      const cropDataUrl = cropSelectionToDataUrl(strokesRef.current, rect);
       onReviewSelect?.(rect, cropDataUrl);
     }
-    drawAll();
+    scheduleDraw();
   }
 
   function finishStroke(stroke: Stroke) {
@@ -557,32 +712,76 @@ export default function Board({
     strokesRef.current = [...strokesRef.current, stroke];
     redoStackRef.current = [];
     syncUndoRedoState();
-    drawAll();
+    scheduleDraw();
     channelRef.current?.send({
       type: "broadcast",
       event: "stroke_end",
       payload: { stroke },
     });
-    void persistOp({ type: "stroke", stroke });
+    void persistOp({ v: 2, type: "stroke", stroke });
   }
 
   function handlePointerDown(e: React.PointerEvent<HTMLCanvasElement>) {
-    if (e.button !== 0) return;
     const canvas = canvasRef.current;
     if (!canvas) return;
 
+    const [sx, sy] = getScreenPos(e);
+    activePointersRef.current.set(e.pointerId, { x: sx, y: sy });
+
+    // Two-finger touch: always pan & pinch-zoom (abort any in-progress stroke/selection).
+    if (activePointersRef.current.size === 2) {
+      currentStrokeRef.current = null;
+      dragStartRef.current = null;
+      dragRectRef.current = null;
+      panRef.current = null;
+      setIsPanning(false);
+      const pts = [...activePointersRef.current.values()];
+      const dx = pts[1].x - pts[0].x;
+      const dy = pts[1].y - pts[0].y;
+      pinchRef.current = {
+        dist: Math.hypot(dx, dy),
+        midX: (pts[0].x + pts[1].x) / 2,
+        midY: (pts[0].y + pts[1].y) / 2,
+        startCam: { ...cameraRef.current },
+      };
+      scheduleDraw();
+      return;
+    }
+    if (activePointersRef.current.size > 2) return;
+
+    // Middle-mouse drag, Hand tool, or Space+drag: pan camera.
+    const shouldPan =
+      e.button === 1 ||
+      (e.button === 0 && (tool === "hand" || spaceHeldRef.current));
+    if (shouldPan) {
+      e.preventDefault();
+      canvas.setPointerCapture(e.pointerId);
+      const cam = cameraRef.current;
+      panRef.current = {
+        pointerId: e.pointerId,
+        startX: sx,
+        startY: sy,
+        startCamX: cam.x,
+        startCamY: cam.y,
+      };
+      setIsPanning(true);
+      return;
+    }
+
+    if (e.button !== 0) return;
+
+    const worldPos = screenToWorld(sx, sy, cameraRef.current);
+
     if (isTutor && tool === "select") {
       canvas.setPointerCapture(e.pointerId);
-      // Starting a new drag dismisses any previous selection.
       if (selectionRef.current) {
         selectionRef.current = null;
         setSelection(null);
         onReviewSelect?.(null);
       }
-      const pos = getPos(e);
-      dragStartRef.current = pos;
-      dragRectRef.current = { x: pos[0], y: pos[1], w: 0, h: 0 };
-      drawAll();
+      dragStartRef.current = worldPos;
+      dragRectRef.current = { x: worldPos[0], y: worldPos[1], w: 0, h: 0 };
+      scheduleDraw();
       return;
     }
 
@@ -590,46 +789,101 @@ export default function Board({
     if (locked && !isTutor) return;
 
     canvas.setPointerCapture(e.pointerId);
-    const pos = getPos(e);
     currentStrokeRef.current = {
       id: newId(),
       authorId: userId,
       tool: tool === "eraser" ? "eraser" : "pen",
       color: tool === "eraser" ? ERASER_COLOR : penColor,
       width: tool === "eraser" ? ERASER_WIDTH : penWidth,
-      points: [pos],
+      points: [worldPos],
     };
-    drawAll();
+    scheduleDraw();
   }
 
   function handlePointerMove(e: React.PointerEvent<HTMLCanvasElement>) {
-    const pos = getPos(e);
+    const [sx, sy] = getScreenPos(e);
+    if (activePointersRef.current.has(e.pointerId)) {
+      activePointersRef.current.set(e.pointerId, { x: sx, y: sy });
+    }
+
+    // Two-finger pan & pinch-zoom.
+    if (pinchRef.current && activePointersRef.current.size === 2) {
+      const pts = [...activePointersRef.current.values()];
+      const dx = pts[1].x - pts[0].x;
+      const dy = pts[1].y - pts[0].y;
+      const dist = Math.hypot(dx, dy);
+      const midX = (pts[0].x + pts[1].x) / 2;
+      const midY = (pts[0].y + pts[1].y) / 2;
+      const pinch = pinchRef.current;
+      const scale = pinch.dist > 0 ? dist / pinch.dist : 1;
+      const nextZoom = clampZoom(pinch.startCam.zoom * scale);
+      const [wx, wy] = screenToWorld(pinch.midX, pinch.midY, pinch.startCam);
+      updateCamera({
+        x: wx - midX / nextZoom,
+        y: wy - midY / nextZoom,
+        zoom: nextZoom,
+      });
+      return;
+    }
+
+    // Single-pointer pan (Hand / Space / middle-mouse).
+    if (panRef.current && panRef.current.pointerId === e.pointerId) {
+      const pan = panRef.current;
+      const cam = cameraRef.current;
+      updateCamera({
+        x: pan.startCamX - (sx - pan.startX) / cam.zoom,
+        y: pan.startCamY - (sy - pan.startY) / cam.zoom,
+        zoom: cam.zoom,
+      });
+      return;
+    }
+
+    const worldPos = screenToWorld(sx, sy, cameraRef.current);
 
     if (dragStartRef.current && dragRectRef.current) {
       const start = dragStartRef.current;
       dragRectRef.current = {
-        x: Math.min(start[0], pos[0]),
-        y: Math.min(start[1], pos[1]),
-        w: Math.abs(pos[0] - start[0]),
-        h: Math.abs(pos[1] - start[1]),
+        x: Math.min(start[0], worldPos[0]),
+        y: Math.min(start[1], worldPos[1]),
+        w: Math.abs(worldPos[0] - start[0]),
+        h: Math.abs(worldPos[1] - start[1]),
       };
-      drawAll();
+      scheduleDraw();
       return;
     }
 
     const stroke = currentStrokeRef.current;
     if (!stroke) return;
     const last = stroke.points[stroke.points.length - 1];
-    // Drop sub-pixel jitter so stroke payloads stay small.
-    if (Math.abs(pos[0] - last[0]) < 0.0015 && Math.abs(pos[1] - last[1]) < 0.0015) {
+    // Drop sub-pixel jitter (~1.5 screen px) so stroke payloads stay small.
+    const minWorldDelta = 1.5 / cameraRef.current.zoom;
+    if (
+      Math.abs(worldPos[0] - last[0]) < minWorldDelta &&
+      Math.abs(worldPos[1] - last[1]) < minWorldDelta
+    ) {
       return;
     }
-    stroke.points.push(pos);
-    drawAll();
+    stroke.points.push(worldPos);
+    scheduleDraw();
     maybeBroadcastProgress(stroke);
   }
 
   function handlePointerUp(e: React.PointerEvent<HTMLCanvasElement>) {
+    activePointersRef.current.delete(e.pointerId);
+
+    if (pinchRef.current) {
+      if (activePointersRef.current.size < 2) {
+        pinchRef.current = null;
+      }
+      return;
+    }
+
+    if (panRef.current && panRef.current.pointerId === e.pointerId) {
+      panRef.current = null;
+      setIsPanning(false);
+      return;
+    }
+
     if (dragStartRef.current) {
       finishSelectionDrag();
       return;
@@ -640,40 +894,44 @@ export default function Board({
       currentStrokeRef.current = null;
       return;
     }
-    void e;
     finishStroke(stroke);
   }
 
-  function handlePointerCancel() {
-    // Abort whatever was in progress (stroke or selection drag).
+  function handlePointerCancel(e: React.PointerEvent<HTMLCanvasElement>) {
+    activePointersRef.current.delete(e.pointerId);
+    if (activePointersRef.current.size < 2) {
+      pinchRef.current = null;
+    }
+    if (panRef.current && panRef.current.pointerId === e.pointerId) {
+      panRef.current = null;
+      setIsPanning(false);
+    }
     currentStrokeRef.current = null;
     dragStartRef.current = null;
     dragRectRef.current = null;
-    drawAll();
+    scheduleDraw();
   }
 
   // ---------- toolbar actions ----------
 
   const handleUndo = useCallback(async () => {
     if (locked && !isTutor) return;
-    // Undo the current user's last non-undone stroke.
-    // (strokesRef only contains non-undone strokes: undo ops remove them.)
     for (let i = strokesRef.current.length - 1; i >= 0; i--) {
       const stroke = strokesRef.current[i];
       if (stroke.authorId !== userId) continue;
       strokesRef.current = strokesRef.current.filter((s) => s.id !== stroke.id);
       redoStackRef.current.push(stroke);
       syncUndoRedoState();
-      drawAll();
+      scheduleDraw();
       channelRef.current?.send({
         type: "broadcast",
         event: "undo",
         payload: { strokeId: stroke.id },
       });
-      await persistOp({ type: "undo", strokeId: stroke.id });
+      await persistOp({ v: 2, type: "undo", strokeId: stroke.id });
       return;
     }
-  }, [locked, isTutor, userId, syncUndoRedoState, drawAll, persistOp]);
+  }, [locked, isTutor, userId, syncUndoRedoState, scheduleDraw, persistOp]);
 
   const handleRedo = useCallback(async () => {
     if (locked && !isTutor) return;
@@ -683,31 +941,104 @@ export default function Board({
       strokesRef.current = [...strokesRef.current, stroke];
     }
     syncUndoRedoState();
-    drawAll();
+    scheduleDraw();
     channelRef.current?.send({
       type: "broadcast",
       event: "stroke_end",
       payload: { stroke },
     });
-    await persistOp({ type: "stroke", stroke });
-  }, [locked, isTutor, syncUndoRedoState, drawAll, persistOp]);
+    await persistOp({ v: 2, type: "stroke", stroke });
+  }, [locked, isTutor, syncUndoRedoState, scheduleDraw, persistOp]);
 
-  // Keyboard shortcuts: Escape dismisses selection; Ctrl/Cmd+Z undo; Ctrl+Y / Cmd+Shift+Z redo.
+  const handleZoomBy = useCallback(
+    (factor: number) => {
+      const canvas = canvasRef.current;
+      const wCss = canvas?.clientWidth ?? window.innerWidth;
+      const hCss = canvas?.clientHeight ?? window.innerHeight;
+      const cx = wCss / 2;
+      const cy = hCss / 2;
+      const cam = cameraRef.current;
+      const nextZoom = clampZoom(cam.zoom * factor);
+      const [wx, wy] = screenToWorld(cx, cy, cam);
+      updateCamera({
+        x: wx - cx / nextZoom,
+        y: wy - cy / nextZoom,
+        zoom: nextZoom,
+      });
+    },
+    [updateCamera]
+  );
+
+  const handleFitToContent = useCallback(() => {
+    const strokes = strokesRef.current;
+    if (strokes.length === 0) {
+      updateCamera({ ...DEFAULT_CAMERA });
+      return;
+    }
+    let minX = Infinity;
+    let minY = Infinity;
+    let maxX = -Infinity;
+    let maxY = -Infinity;
+    for (const s of strokes) {
+      const b = getStrokeBounds(s);
+      if (!b) continue;
+      if (b.minX < minX) minX = b.minX;
+      if (b.minY < minY) minY = b.minY;
+      if (b.maxX > maxX) maxX = b.maxX;
+      if (b.maxY > maxY) maxY = b.maxY;
+    }
+    if (!isFinite(minX) || !isFinite(minY)) {
+      updateCamera({ ...DEFAULT_CAMERA });
+      return;
+    }
+
+    const canvas = canvasRef.current;
+    const wCss = canvas?.clientWidth ?? window.innerWidth;
+    const hCss = canvas?.clientHeight ?? window.innerHeight;
+    const padX = Math.min(120, wCss * 0.12);
+    const padY = Math.min(110, hCss * 0.14);
+    const availW = Math.max(120, wCss - padX * 2);
+    const availH = Math.max(120, hCss - padY * 2);
+    const contentW = Math.max(40, maxX - minX);
+    const contentH = Math.max(40, maxY - minY);
+    const nextZoom = Math.min(2, Math.max(MIN_ZOOM, Math.min(availW / contentW, availH / contentH)));
+    const centerX = (minX + maxX) / 2;
+    const centerY = (minY + maxY) / 2;
+    updateCamera({
+      x: centerX - wCss / (2 * nextZoom),
+      y: centerY - hCss / (2 * nextZoom),
+      zoom: nextZoom,
+    });
+  }, [updateCamera]);
+
+  // Keyboard shortcuts: Space to pan, Escape to dismiss selection, Ctrl/Cmd+Z undo, Ctrl+Y / Cmd+Shift+Z redo.
   useEffect(() => {
-    function onKeyDown(e: KeyboardEvent) {
-      const target = e.target as HTMLElement | null;
-      const isEditingText =
-        target &&
-        (target.tagName === "INPUT" ||
-          target.tagName === "TEXTAREA" ||
-          target.tagName === "SELECT" ||
-          target.isContentEditable);
+    function isEditing(target: EventTarget | null): boolean {
+      const el = target as HTMLElement | null;
+      return Boolean(
+        el &&
+          (el.tagName === "INPUT" ||
+            el.tagName === "TEXTAREA" ||
+            el.tagName === "SELECT" ||
+            el.isContentEditable)
+      );
+    }
 
+    function onKeyDown(e: KeyboardEvent) {
       if (e.key === "Escape" && isTutor) {
         dismissSelection();
         return;
       }
-      if (isEditingText) return;
+      if (isEditing(e.target)) return;
+
+      if (e.code === "Space") {
+        e.preventDefault();
+        if (!spaceHeldRef.current) {
+          spaceHeldRef.current = true;
+          setSpaceHeld(true);
+        }
+        return;
+      }
 
       const mod = e.metaKey || e.ctrlKey;
       if (mod && e.key.toLowerCase() === "z") {
@@ -722,10 +1053,29 @@ export default function Board({
         void handleRedo();
       }
     }
+
+    function onKeyUp(e: KeyboardEvent) {
+      if (e.code === "Space") {
+        spaceHeldRef.current = false;
+        setSpaceHeld(false);
+      }
+    }
+
+    function onBlur() {
+      spaceHeldRef.current = false;
+      setSpaceHeld(false);
+    }
+
     window.addEventListener("keydown", onKeyDown);
-    return () => window.removeEventListener("keydown", onKeyDown);
+    window.addEventListener("keyup", onKeyUp);
+    window.addEventListener("blur", onBlur);
+    return () => {
+      window.removeEventListener("keydown", onKeyDown);
+      window.removeEventListener("keyup", onKeyUp);
+      window.removeEventListener("blur", onBlur);
+    };
     // eslint-disable-next-line react-hooks/exhaustive-deps
-  }, [isTutor, handleUndo, handleRedo, onReviewSelect, drawAll]);
+  }, [isTutor, handleUndo, handleRedo, onReviewSelect, scheduleDraw]);
 
   async function handleClear() {
     strokesRef.current = [];
@@ -733,7 +1083,7 @@ export default function Board({
     remoteDraftsRef.current.clear();
     currentStrokeRef.current = null;
     syncUndoRedoState();
-    drawAll();
+    scheduleDraw();
     channelRef.current?.send({
       type: "broadcast",
       event: "clear",
@@ -787,48 +1137,51 @@ export default function Board({
 
   const colorLabels = ["Black", "Red", "Blue"];
 
+  const canvasCursor = isPanning
+    ? "grabbing"
+    : tool === "hand" || spaceHeld
+      ? "grab"
+      : tool === "select"
+        ? "crosshair"
+        : "default";
+
+  const checkingScreenPos = checkingRect
+    ? worldToScreen(checkingRect.x, checkingRect.y, camera)
+    : null;
+
   return (
-    <div className="room-dotted-bg relative flex h-full w-full items-center justify-center overflow-hidden select-none">
-      {/* Phase A: centred 16:10 board scaled to fit the viewport, with the warm
-          dotted background filling the entire screen. */}
-      <div
-        className="board-overlay relative rounded-2xl border border-[#EADFD3]/70"
-        style={{
-          width: "min(100vw, calc(100dvh * 1.6))",
-          height: "min(100dvh, calc(100vw / 1.6))",
-        }}
-      >
-        <canvas
-          ref={canvasRef}
-          className="absolute inset-0 h-full w-full touch-none"
-          style={{ cursor: tool === "select" ? "crosshair" : "default" }}
-          onPointerDown={handlePointerDown}
-          onPointerMove={handlePointerMove}
-          onPointerUp={handlePointerUp}
-          onPointerCancel={handlePointerCancel}
-          onContextMenu={(e) => e.preventDefault()}
-        />
-        {/* Non-blocking "Checking..." badge: HTML overlay, canvas stays fully
-            usable (pointer-events-none, no re-render of canvas content). */}
-        {checkingRect && (
-          <div
-            className={`pointer-events-none absolute z-10 rounded-full bg-[#B5532F] px-2.5 py-1 text-xs font-bold text-white shadow-sm ${
-              checkingRect.y > 0.08 ? "-translate-y-full" : ""
-            }`}
-            style={{
-              left: `${Math.min(85, Math.max(0, checkingRect.x * 100))}%`,
-              top: `${Math.min(100, Math.max(0, checkingRect.y * 100))}%`,
-            }}
-          >
-            Checking...
-          </div>
-        )}
-        {/* Note overlay (rings + floating NoteBoxes): rendered above the canvas
-            in the same % coordinate space. pointer-events-none so untouched
-            areas pass through to the canvas; NoteBoxes opt back in. */}
-        <div className="pointer-events-none absolute inset-0 z-10">
-          {children}
+    <div
+      ref={bgRef}
+      className="room-dotted-bg relative h-full w-full overflow-hidden select-none"
+    >
+      {/* Full-viewport infinite canvas */}
+      <canvas
+        ref={canvasRef}
+        className="absolute inset-0 h-full w-full touch-none"
+        style={{ cursor: canvasCursor }}
+        onPointerDown={handlePointerDown}
+        onPointerMove={handlePointerMove}
+        onPointerUp={handlePointerUp}
+        onPointerCancel={handlePointerCancel}
+        onContextMenu={(e) => e.preventDefault()}
+      />
+
+      {/* Non-blocking "Checking..." badge positioned at the world rect's screen coords */}
+      {checkingScreenPos && (
+        <div
+          className="pointer-events-none absolute z-20 -translate-y-full rounded-full bg-[#B5532F] px-2.5 py-1 text-xs font-bold text-white shadow-sm"
+          style={{
+            left: checkingScreenPos[0],
+            top: Math.max(36, checkingScreenPos[1] - 6),
+          }}
+        >
+          Checking...
         </div>
+      )}
+
+      {/* World-anchored rings + constant-screen-size NoteBoxes */}
+      <div className="pointer-events-none absolute inset-0 z-10 overflow-hidden">
+        {children?.(camera)}
       </div>
 
       {/* ---- Floating HUD (all panels sit over the full-screen canvas) ---- */}
@@ -875,9 +1228,8 @@ export default function Board({
           </button>
           <button
             type="button"
-            disabled
-            title="Available in infinite canvas (Phase B)"
-            className="cursor-not-allowed rounded-xl px-3 py-1.5 text-xs font-bold text-[#B3A496]"
+            className={toolBtnClass(tool === "hand")}
+            onClick={() => setTool("hand")}
           >
             Hand
           </button>
@@ -1019,35 +1371,34 @@ export default function Board({
           </div>
         </div>
 
-        {/* Bottom-left: Zoom controls (inactive until Phase B) */}
-        <div
-          className="floating-panel pointer-events-auto absolute bottom-4 left-4 flex items-center gap-1 rounded-2xl px-2.5 py-1.5 text-xs"
-          title="Zoom & Fit to content available in Phase B"
-        >
+        {/* Bottom-left: Zoom controls & Fit to content */}
+        <div className="floating-panel pointer-events-auto absolute bottom-4 left-4 flex items-center gap-1 rounded-2xl px-2.5 py-1.5 text-xs">
           <button
             type="button"
-            disabled
             aria-label="Zoom out"
-            className="cursor-not-allowed rounded-lg px-2 py-1 font-bold text-[#B3A496]"
+            disabled={camera.zoom <= MIN_ZOOM}
+            onClick={() => handleZoomBy(1 / 1.25)}
+            className="rounded-lg px-2 py-1 font-bold text-[#3D3129] transition-colors hover:bg-[#F5ECE2] disabled:cursor-default disabled:text-[#B3A496] disabled:hover:bg-transparent"
           >
             −
           </button>
-          <span className="min-w-[42px] text-center font-bold text-[#8A7766]">
-            100%
+          <span className="min-w-[44px] text-center font-bold text-[#3D3129]">
+            {Math.round(camera.zoom * 100)}%
           </span>
           <button
             type="button"
-            disabled
             aria-label="Zoom in"
-            className="cursor-not-allowed rounded-lg px-2 py-1 font-bold text-[#B3A496]"
+            disabled={camera.zoom >= MAX_ZOOM}
+            onClick={() => handleZoomBy(1.25)}
+            className="rounded-lg px-2 py-1 font-bold text-[#3D3129] transition-colors hover:bg-[#F5ECE2] disabled:cursor-default disabled:text-[#B3A496] disabled:hover:bg-transparent"
           >
             +
           </button>
           <div className="mx-1 h-4 w-px bg-[#EADFD3]" />
           <button
             type="button"
-            disabled
-            className="cursor-not-allowed rounded-lg px-2 py-1 font-bold text-[#B3A496]"
+            onClick={handleFitToContent}
+            className="rounded-lg px-2 py-1 font-bold text-[#3D3129] transition-colors hover:bg-[#F5ECE2]"
           >
             Fit to content
           </button>

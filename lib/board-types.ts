@@ -1,14 +1,51 @@
 // Shared whiteboard types and helpers.
-// All coordinates and sizes are normalised to [0..1] relative to the canvas
-// width/height, so a phone and a laptop show the identical board.
+// Phase B (v2): All coordinates, rects, and stroke widths are in world units
+// (CSS px at zoom 1). Legacy ops without `v: 2` are treated as normalised
+// [0..1] on a 1600×1000 board and converted on load.
 
 export type Point = [number, number];
 
-export interface NormalizedRect {
-  x: number; // [0..1]
-  y: number; // [0..1]
-  w: number; // [0..1], >= 0
-  h: number; // [0..1], >= 0
+export interface WorldRect {
+  x: number; // world CSS px at zoom 1
+  y: number;
+  w: number; // >= 0
+  h: number; // >= 0
+}
+
+/** Alias kept for compatibility with existing imports. */
+export type NormalizedRect = WorldRect;
+
+export interface Camera {
+  /** World X at the top-left corner of the viewport. */
+  x: number;
+  /** World Y at the top-left corner of the viewport. */
+  y: number;
+  /** Zoom factor (0.25 .. 4.0). */
+  zoom: number;
+}
+
+export const DEFAULT_CAMERA: Camera = { x: 0, y: 0, zoom: 1 };
+export const MIN_ZOOM = 0.25;
+export const MAX_ZOOM = 4;
+
+/** Legacy v1 board dimensions used to migrate normalised [0..1] ops/notes. */
+export const LEGACY_BOARD_W = 1600;
+export const LEGACY_BOARD_H = 1000;
+
+export function screenToWorld(
+  sx: number,
+  sy: number,
+  camera: Camera
+): Point {
+  return [sx / camera.zoom + camera.x, sy / camera.zoom + camera.y];
+}
+
+export function worldToScreen(
+  wx: number,
+  wy: number,
+  camera: Camera
+): Point {
+  return [(wx - camera.x) * camera.zoom, (wy - camera.y) * camera.zoom];
 }
 
 export interface Stroke {
@@ -16,26 +53,52 @@ export interface Stroke {
   authorId: string;
   tool: "pen" | "eraser";
   color: string;
-  width: number; // normalised pen width (relative to canvas width)
+  width: number; // world CSS px at zoom 1 (v2)
   points: Point[];
 }
 
 export type BoardOp =
-  | { type: "stroke"; stroke: Stroke }
-  | { type: "undo"; strokeId: string };
+  | { v?: 2; type: "stroke"; stroke: Stroke }
+  | { v?: 2; type: "undo"; strokeId: string };
 
 export const PEN_COLORS: string[] = ["#111827", "#dc2626", "#2563eb"];
-export const PEN_WIDTHS = { thin: 0.003, thick: 0.007 };
-export const ERASER_WIDTH = 0.025;
+export const PEN_WIDTHS = { thin: 3, thick: 7 };
+export const ERASER_WIDTH = 28;
+
+/** Convert a legacy v1 stroke (normalised [0..1]) into world units. */
+export function migrateLegacyStroke(stroke: Stroke): Stroke {
+  return {
+    ...stroke,
+    width: stroke.width * LEGACY_BOARD_W,
+    points: stroke.points.map(([nx, ny]) => [
+      nx * LEGACY_BOARD_W,
+      ny * LEGACY_BOARD_H,
+    ]),
+  };
+}
+
+/** Normalize an incoming/loaded BoardOp to v2 world units. */
+export function normalizeBoardOp(op: BoardOp): BoardOp {
+  if (op.type === "undo") {
+    return { v: 2, type: "undo", strokeId: op.strokeId };
+  }
+  if (op.v === 2) return op;
+  return {
+    v: 2,
+    type: "stroke",
+    stroke: migrateLegacyStroke(op.stroke),
+  };
+}
 
 /**
- * Replay a board op log in order:
+ * Replay a board op log in order (converting any legacy v1 ops to world units):
  * - "stroke" ops add (or replace, deduplicating by) stroke.id.
  * - "undo" ops remove the stroke with that id.
  */
 export function applyOps(ops: BoardOp[]): Stroke[] {
   const strokesById = new Map<string, Stroke>();
-  for (const op of ops) {
+  for (const rawOp of ops) {
+    const op = normalizeBoardOp(rawOp);
     if (op.type === "undo") {
       strokesById.delete(op.strokeId);
     } else {

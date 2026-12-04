@@ -13,23 +13,19 @@ import { useCallback, useEffect, useMemo, useRef, useState } from "react";
 import Board from "@/components/Board";
 import NoteBox from "@/components/NoteBox";
 import type { ReviewResult } from "@/lib/ai"; // type-only import (server module)
-import type { BoardOp, NormalizedRect } from "@/lib/board-types";
-import { isSharedNote } from "@/lib/note-types";
+import type { BoardOp, Camera, WorldRect } from "@/lib/board-types";
+import { isSharedNote, normalizeSharedNote } from "@/lib/note-types";
 import type { NoteItem, SharedNote } from "@/lib/note-types";
 import { createClient } from "@/lib/supabase/client";
 import type { RoomStudent } from "@/lib/note-types";
 
-/** Default floating-note geometry (CSS px for w/h). */
-const NOTE_W = 280;
-const NOTE_H = 220;
+/** Default floating-note geometry (constant screen CSS px for w/h). */
+const NOTE_W = 300;
+const NOTE_H = 260;
 
-/** Place the note near rect, to the right if it fits, else to the left. */
-function notePositionForRect(rect: NormalizedRect): { x: number; y: number } {
-  const rightX = rect.x + rect.w + 0.02;
-  const useRight = rightX <= 0.65;
-  const x = useRight ? rightX : Math.max(0.02, rect.x - 0.3);
-  const y = Math.min(0.65, Math.max(0.02, rect.y));
-  return { x, y };
+/** Place the note near rect in world coordinates (24 world px to the right). */
+function notePositionForRect(rect: WorldRect): { x: number; y: number } {
+  return { x: rect.x + rect.w + 24, y: rect.y };
 }
 
 export default function RoomWorkspace({
@@ -58,7 +54,7 @@ export default function RoomWorkspace({
   const supabase = useMemo(() => createClient(), []);
 
   // ---- Tutor-only review state (never broadcast, never persisted) ----
-  const [selectedRect, setSelectedRect] = useState<NormalizedRect | null>(null);
+  const [selectedRect, setSelectedRect] = useState<WorldRect | null>(null);
   const [checking, setChecking] = useState(false);
   const [reviewError, setReviewError] = useState<string | null>(null);
   const [shareError, setShareError] = useState<string | null>(null);
@@ -72,7 +68,7 @@ export default function RoomWorkspace({
   // Seeded from initialSharedNotes so the tutor also sees previously shared
   // notes on refresh. Private notes live ONLY here.
   const [notes, setNotes] = useState<NoteItem[]>(() =>
-    initialSharedNotes.map((sn) => ({
+    initialSharedNotes.map(normalizeSharedNote).map((sn) => ({
       id: sn.id,
       rect: sn.rect,
       result: {
@@ -104,8 +100,9 @@ export default function RoomWorkspace({
   );
 
   // ---- Student shared-note state ----
-  const [sharedNotes, setSharedNotes] =
-    useState<SharedNote[]>(initialSharedNotes);
+  const [sharedNotes, setSharedNotes] = useState<SharedNote[]>(() =>
+    initialSharedNotes.map(normalizeSharedNote)
+  );
   // Per-note local UI state so students can drag/minimise/resize without
   // affecting anyone else.
   const [studentUi, setStudentUi] = useState<
@@ -139,7 +136,7 @@ export default function RoomWorkspace({
   // ---------- review flow (tutor only) ----------
 
   const handleReviewSelect = useCallback(
-    (rect: NormalizedRect | null, cropDataUrl?: string | null) => {
+    (rect: WorldRect | null, cropDataUrl?: string | null) => {
       // Selection dismissed (Escape / Dismiss button / new drag start):
       // abort any in-flight request and clear tutor-only state.
       if (!rect) {
@@ -243,6 +240,7 @@ export default function RoomWorkspace({
   const buildSharedNote = (note: NoteItem): SharedNote => ({
     // PRIVACY RULE: ONLY these fields — no transcription, no cropDataUrl,
     // no mistake_type, no chapter_guess.
+    v: 2,
     id: note.id,
     rect: note.rect,
     verdict: note.result.verdict,
@@ -413,7 +411,8 @@ export default function RoomWorkspace({
 
   // ---------- student shared note events ----------
 
-  const handleSharedNote = useCallback((note: SharedNote) => {
+  const handleSharedNote = useCallback((rawNote: SharedNote) => {
+    const note = normalizeSharedNote(rawNote);
     setSharedNotes((prev) =>
       prev.some((n) => n.id === note.id) ? prev : [...prev, note]
     );
@@ -459,7 +458,8 @@ export default function RoomWorkspace({
     }
     const loaded = (rows ?? [])
       .map((row) => row.data as unknown)
-      .filter(isSharedNote);
+      .filter(isSharedNote)
+      .map(normalizeSharedNote);
     if (isTutor) {
       // Merge: keep the tutor's local unshared private notes; shared notes
       // come from the DB (source of truth).
@@ -568,68 +568,86 @@ export default function RoomWorkspace({
           isTutor ? registerChannelActions : undefined
         }
       >
-        {/* Board rings: dashed terracotta for private, solid sage for shared.
-            Clicking a ring reopens/expands its note if minimised. */}
-        {ringItems.map((item) => (
-          <button
-            key={`ring-${item.id}`}
-            type="button"
-            tabIndex={item.minimized ? 0 : -1}
-            aria-label={`Highlight: ${item.result.title}`}
-            className={`absolute z-10 rounded-xl border-2 ${
-              item.minimized
-                ? "pointer-events-auto cursor-pointer"
-                : "pointer-events-none"
-            } ${
-              item.shared
-                ? "border-[#7FA488] border-solid"
-                : "border-[#B5532F]/80 border-dashed"
-            }`}
-            style={{
-              left: `${item.rect.x * 100}%`,
-              top: `${item.rect.y * 100}%`,
-              width: `${item.rect.w * 100}%`,
-              height: `${item.rect.h * 100}%`,
-              background: item.shared
-                ? "rgba(127, 164, 136, 0.10)"
-                : "rgba(181, 83, 47, 0.08)",
-            }}
-            onClick={(e) => {
-              e.stopPropagation();
-              if (isTutor) {
-                handleLocalNoteChange(item.id, { minimized: false });
-              } else {
-                handleStudentUiChange(item.id, { minimized: false });
-              }
-            }}
-          />
-        ))}
+        {(camera: Camera) => (
+          <>
+            {/* Rings layer: anchored in world coordinates and scaled with the
+                camera transform so rings move/zoom in lockstep with strokes. */}
+            <div
+              className="pointer-events-none absolute left-0 top-0"
+              style={{
+                transform: `translate(${-camera.x * camera.zoom}px, ${-camera.y * camera.zoom}px) scale(${camera.zoom})`,
+                transformOrigin: "0 0",
+              }}
+            >
+              {ringItems.map((item) => (
+                <button
+                  key={`ring-${item.id}`}
+                  type="button"
+                  tabIndex={item.minimized ? 0 : -1}
+                  aria-label={`Highlight: ${item.result.title}`}
+                  className={`absolute z-10 ${
+                    item.minimized
+                      ? "pointer-events-auto cursor-pointer"
+                      : "pointer-events-none"
+                  } ${
+                    item.shared
+                      ? "border-[#7FA488] border-solid"
+                      : "border-[#B5532F]/80 border-dashed"
+                  }`}
+                  style={{
+                    left: item.rect.x,
+                    top: item.rect.y,
+                    width: item.rect.w,
+                    height: item.rect.h,
+                    borderWidth: Math.max(1, 2 / camera.zoom),
+                    borderRadius: 12 / camera.zoom,
+                    background: item.shared
+                      ? "rgba(127, 164, 136, 0.10)"
+                      : "rgba(181, 83, 47, 0.08)",
+                  }}
+                  onClick={(e) => {
+                    e.stopPropagation();
+                    if (isTutor) {
+                      handleLocalNoteChange(item.id, { minimized: false });
+                    } else {
+                      handleStudentUiChange(item.id, { minimized: false });
+                    }
+                  }}
+                />
+              ))}
+            </div>
 
-        {/* Floating note boxes. Tutor: notes state; Student: shared-only. */}
-        {(isTutor ? notes : studentNoteItems).map((item) => (
-          <NoteBox
-            key={item.id}
-            note={item}
-            isTutor={isTutor}
-            shared={item.shared}
-            sharing={sharingIds.has(item.id)}
-            onDismiss={handleDismiss}
-            onShare={handleShare}
-            onSaveToVault={handleVaultOpen}
-            onLocalChange={
-              isTutor ? handleLocalNoteChange : handleStudentUiChange
-            }
-            roomSubject={isTutor ? roomSubject : undefined}
-            roomForm={isTutor ? roomForm : undefined}
-            roomChapter={isTutor ? roomChapter : undefined}
-            students={isTutor ? students : undefined}
-            savingToVault={savingToVaultIds.has(item.id)}
-            saveToVaultError={
-              isTutor && vaultErrorNoteId === item.id ? vaultSaveError : null
-            }
-            onConfirmSaveToVault={isTutor ? handleConfirmSaveToVault : undefined}
-          />
-        ))}
+            {/* Floating note boxes: constant screen size, anchored at
+                worldToScreen(note.x, note.y, camera). */}
+            {(isTutor ? notes : studentNoteItems).map((item) => (
+              <NoteBox
+                key={item.id}
+                note={item}
+                camera={camera}
+                isTutor={isTutor}
+                shared={item.shared}
+                sharing={sharingIds.has(item.id)}
+                onDismiss={handleDismiss}
+                onShare={handleShare}
+                onSaveToVault={handleVaultOpen}
+                onLocalChange={
+                  isTutor ? handleLocalNoteChange : handleStudentUiChange
+                }
+                roomSubject={isTutor ? roomSubject : undefined}
+                roomForm={isTutor ? roomForm : undefined}
+                roomChapter={isTutor ? roomChapter : undefined}
+                students={isTutor ? students : undefined}
+                savingToVault={savingToVaultIds.has(item.id)}
+                saveToVaultError={
+                  isTutor && vaultErrorNoteId === item.id ? vaultSaveError : null
+                }
+                onConfirmSaveToVault={
+                  isTutor ? handleConfirmSaveToVault : undefined
+                }
+              />
+            ))}
+          </>
+        )}
       </Board>
     </div>
   );
