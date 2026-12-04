@@ -9,8 +9,11 @@
 // transcription, cropDataUrl, or raw /api/review results.
 
 import { useCallback, useEffect, useMemo, useRef, useState } from "react";
+import Link from "next/link";
 import type { RealtimeChannel } from "@supabase/supabase-js";
 import { createClient } from "@/lib/supabase/client";
+import CopyLinkButton from "@/components/CopyLinkButton";
+import LogoutButton from "@/components/LogoutButton";
 import {
   ERASER_WIDTH,
   PEN_COLORS,
@@ -40,10 +43,20 @@ function drawStroke(
   ctx: CanvasRenderingContext2D,
   stroke: Stroke,
   wCss: number,
-  hCss: number
+  hCss: number,
+  isOffscreenWhite = false
 ) {
   if (stroke.points.length === 0) return;
-  ctx.strokeStyle = stroke.color;
+  const isTransparentErase = stroke.tool === "eraser" && !isOffscreenWhite;
+  ctx.save();
+  if (isTransparentErase) {
+    ctx.globalCompositeOperation = "destination-out";
+    ctx.strokeStyle = "rgba(0,0,0,1)";
+    ctx.fillStyle = "rgba(0,0,0,1)";
+  } else {
+    ctx.strokeStyle = stroke.tool === "eraser" ? ERASER_COLOR : stroke.color;
+    ctx.fillStyle = stroke.tool === "eraser" ? ERASER_COLOR : stroke.color;
+  }
   ctx.lineWidth = Math.max(1, stroke.width * wCss);
   ctx.lineJoin = "round";
   ctx.lineCap = "round";
@@ -51,9 +64,9 @@ function drawStroke(
     // Single tap: draw a dot.
     const [x, y] = stroke.points[0];
     ctx.beginPath();
-    ctx.fillStyle = stroke.color;
     ctx.arc(x * wCss, y * hCss, ctx.lineWidth / 2, 0, Math.PI * 2);
     ctx.fill();
+    ctx.restore();
     return;
   }
   ctx.beginPath();
@@ -64,6 +77,7 @@ function drawStroke(
     ctx.lineTo(x * wCss, y * hCss);
   }
   ctx.stroke();
+  ctx.restore();
 }
 
 function drawSelection(
@@ -73,16 +87,23 @@ function drawSelection(
   hCss: number
 ) {
   ctx.save();
-  ctx.strokeStyle = "#2563eb";
+  ctx.strokeStyle = "#B5532F";
   ctx.lineWidth = 2;
   ctx.setLineDash([6, 4]);
-  ctx.fillStyle = "rgba(37, 99, 235, 0.08)";
+  ctx.fillStyle = "rgba(181, 83, 47, 0.08)";
   const x = rect.x * wCss;
   const y = rect.y * hCss;
   const w = rect.w * wCss;
   const h = rect.h * hCss;
-  ctx.fillRect(x, y, w, h);
-  ctx.strokeRect(x, y, w, h);
+  if (typeof ctx.roundRect === "function") {
+    ctx.beginPath();
+    ctx.roundRect(x, y, w, h, 8);
+    ctx.fill();
+    ctx.stroke();
+  } else {
+    ctx.fillRect(x, y, w, h);
+    ctx.strokeRect(x, y, w, h);
+  }
   ctx.restore();
 }
 
@@ -128,7 +149,7 @@ function cropSelectionToDataUrl(
   const sx = outW / (rect.w * wCss);
   const sy = outH / (rect.h * hCss);
   ctx.setTransform(sx, 0, 0, sy, -rect.x * wCss * sx, -rect.y * hCss * sy);
-  for (const s of strokes) drawStroke(ctx, s, wCss, hCss);
+  for (const s of strokes) drawStroke(ctx, s, wCss, hCss, true);
   ctx.setTransform(1, 0, 0, 1, 0, 0);
 
   return off.toDataURL("image/png");
@@ -140,6 +161,11 @@ export default function Board({
   isTutor,
   initialLocked,
   initialOps,
+  roomSubject,
+  roomForm,
+  roomChapter,
+  studentCount = 0,
+  statusBanners,
   onReviewSelect,
   checkingRect,
   children,
@@ -153,6 +179,11 @@ export default function Board({
   isTutor: boolean;
   initialLocked: boolean;
   initialOps: BoardOp[];
+  roomSubject?: string;
+  roomForm?: number;
+  roomChapter?: string;
+  studentCount?: number;
+  statusBanners?: React.ReactNode;
   onReviewSelect?: (
     rect: NormalizedRect | null,
     cropDataUrl?: string | null
@@ -180,6 +211,7 @@ export default function Board({
   const canvasRef = useRef<HTMLCanvasElement | null>(null);
   // Drawing data lives in refs (not state) so drawing never triggers re-renders.
   const strokesRef = useRef<Stroke[]>(applyOps(initialOps));
+  const redoStackRef = useRef<Stroke[]>([]);
   const remoteDraftsRef = useRef<Map<string, Stroke>>(new Map());
   const currentStrokeRef = useRef<Stroke | null>(null);
   const dragStartRef = useRef<[number, number] | null>(null);
@@ -199,6 +231,15 @@ export default function Board({
   const [locked, setLocked] = useState<boolean>(initialLocked);
   const [selection, setSelection] = useState<NormalizedRect | null>(null);
   const [persistError, setPersistError] = useState<string | null>(null);
+  const [canUndo, setCanUndo] = useState<boolean>(() =>
+    strokesRef.current.some((s) => s.authorId === userId)
+  );
+  const [canRedo, setCanRedo] = useState<boolean>(false);
+
+  const syncUndoRedoState = useCallback(() => {
+    setCanUndo(strokesRef.current.some((s) => s.authorId === userId));
+    setCanRedo(redoStackRef.current.length > 0);
+  }, [userId]);
 
   // ---------- drawing ----------
 
@@ -219,8 +260,9 @@ export default function Board({
       canvas.height = targetH;
     }
     ctx.setTransform(dpr, 0, 0, dpr, 0, 0);
-    ctx.fillStyle = "#ffffff";
-    ctx.fillRect(0, 0, wCss, hCss);
+    // Transparent canvas so the warm cream dotted background shows through
+    // and destination-out eraser never paints white streaks.
+    ctx.clearRect(0, 0, wCss, hCss);
     for (const s of strokesRef.current) drawStroke(ctx, s, wCss, hCss);
     for (const s of remoteDraftsRef.current.values()) {
       drawStroke(ctx, s, wCss, hCss);
@@ -308,18 +350,15 @@ export default function Board({
     }
     const ops = (rows ?? []).map((row) => row.data).filter(isBoardOp);
     const reloaded = applyOps(ops);
-    // Race guard: preserve only genuinely in-flight local strokes that haven't
-    // finished persisting yet (so a tutor Clear while away actually clears).
-    const undoneIds = new Set(
-      ops.filter((op) => op.type === "undo").map((op) => op.strokeId)
-    );
+    // Race guard: preserve only genuinely in-flight local strokes (new or redone)
+    // that haven't finished persisting yet (so a tutor Clear while away clears).
     const preserved = strokesRef.current.filter(
       (s) =>
         pendingStrokeIdsRef.current.has(s.id) &&
-        !reloaded.some((n) => n.id === s.id) &&
-        !undoneIds.has(s.id)
+        !reloaded.some((n) => n.id === s.id)
     );
     strokesRef.current = [...reloaded, ...preserved];
+    syncUndoRedoState();
     drawAll();
     const { data: room, error: roomError } = await supabase
       .from("rooms")
@@ -331,7 +370,7 @@ export default function Board({
       return;
     }
     if (room) setLocked(room.locked);
-  }, [roomId, supabase, drawAll]);
+  }, [roomId, supabase, drawAll, syncUndoRedoState]);
 
   // Latest-callback refs so reloadBoard / the channel effect stay stable
   // across parent re-renders (and don't resubscribe the channel).
@@ -384,7 +423,9 @@ export default function Board({
       })
       .on("broadcast", { event: "clear" }, () => {
         strokesRef.current = [];
+        redoStackRef.current = [];
         remoteDraftsRef.current.clear();
+        syncUndoRedoState();
         drawAll();
       })
       .on("broadcast", { event: "lock" }, (msg) => {
@@ -514,6 +555,8 @@ export default function Board({
     currentStrokeRef.current = null;
     if (strokesRef.current.some((s) => s.id === stroke.id)) return;
     strokesRef.current = [...strokesRef.current, stroke];
+    redoStackRef.current = [];
+    syncUndoRedoState();
     drawAll();
     channelRef.current?.send({
       type: "broadcast",
@@ -609,20 +652,9 @@ export default function Board({
     drawAll();
   }
 
-  // Escape dismisses the tutor's selection rectangle.
-  useEffect(() => {
-    if (!isTutor) return;
-    function onKeyDown(e: KeyboardEvent) {
-      if (e.key === "Escape") dismissSelection();
-    }
-    window.addEventListener("keydown", onKeyDown);
-    return () => window.removeEventListener("keydown", onKeyDown);
-    // eslint-disable-next-line react-hooks/exhaustive-deps
-  }, [isTutor, onReviewSelect, drawAll]);
-
   // ---------- toolbar actions ----------
 
-  async function handleUndo() {
+  const handleUndo = useCallback(async () => {
     if (locked && !isTutor) return;
     // Undo the current user's last non-undone stroke.
     // (strokesRef only contains non-undone strokes: undo ops remove them.)
@@ -630,6 +662,8 @@ export default function Board({
       const stroke = strokesRef.current[i];
       if (stroke.authorId !== userId) continue;
       strokesRef.current = strokesRef.current.filter((s) => s.id !== stroke.id);
+      redoStackRef.current.push(stroke);
+      syncUndoRedoState();
       drawAll();
       channelRef.current?.send({
         type: "broadcast",
@@ -639,12 +673,66 @@ export default function Board({
       await persistOp({ type: "undo", strokeId: stroke.id });
       return;
     }
-  }
+  }, [locked, isTutor, userId, syncUndoRedoState, drawAll, persistOp]);
+
+  const handleRedo = useCallback(async () => {
+    if (locked && !isTutor) return;
+    const stroke = redoStackRef.current.pop();
+    if (!stroke) return;
+    if (!strokesRef.current.some((s) => s.id === stroke.id)) {
+      strokesRef.current = [...strokesRef.current, stroke];
+    }
+    syncUndoRedoState();
+    drawAll();
+    channelRef.current?.send({
+      type: "broadcast",
+      event: "stroke_end",
+      payload: { stroke },
+    });
+    await persistOp({ type: "stroke", stroke });
+  }, [locked, isTutor, syncUndoRedoState, drawAll, persistOp]);
+
+  // Keyboard shortcuts: Escape dismisses selection; Ctrl/Cmd+Z undo; Ctrl+Y / Cmd+Shift+Z redo.
+  useEffect(() => {
+    function onKeyDown(e: KeyboardEvent) {
+      const target = e.target as HTMLElement | null;
+      const isEditingText =
+        target &&
+        (target.tagName === "INPUT" ||
+          target.tagName === "TEXTAREA" ||
+          target.tagName === "SELECT" ||
+          target.isContentEditable);
+
+      if (e.key === "Escape" && isTutor) {
+        dismissSelection();
+        return;
+      }
+      if (isEditingText) return;
+
+      const mod = e.metaKey || e.ctrlKey;
+      if (mod && e.key.toLowerCase() === "z") {
+        e.preventDefault();
+        if (e.shiftKey) {
+          void handleRedo();
+        } else {
+          void handleUndo();
+        }
+      } else if (mod && e.key.toLowerCase() === "y") {
+        e.preventDefault();
+        void handleRedo();
+      }
+    }
+    window.addEventListener("keydown", onKeyDown);
+    return () => window.removeEventListener("keydown", onKeyDown);
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, [isTutor, handleUndo, handleRedo, onReviewSelect, drawAll]);
 
   async function handleClear() {
     strokesRef.current = [];
+    redoStackRef.current = [];
     remoteDraftsRef.current.clear();
     currentStrokeRef.current = null;
+    syncUndoRedoState();
     drawAll();
     channelRef.current?.send({
       type: "broadcast",
@@ -690,126 +778,25 @@ export default function Board({
 
   // ---------- render ----------
 
-  const toolbarBtn = (active: boolean) =>
-    `border px-2.5 py-1 ${
-      active ? "bg-black text-white" : "bg-white text-black"
+  const toolBtnClass = (active: boolean) =>
+    `rounded-xl px-3 py-1.5 text-xs font-bold transition-colors ${
+      active
+        ? "bg-[#F9E7DF] text-[#B5532F]"
+        : "text-[#3D3129] hover:bg-[#F5ECE2]"
     }`;
 
   const colorLabels = ["Black", "Red", "Blue"];
 
   return (
-    <div className="w-full max-w-5xl">
-      {persistError && (
-        <div className="mb-2 flex items-center justify-between gap-2 border border-red-500 bg-red-50 px-3 py-2 text-sm text-red-700">
-          <span>{persistError}</span>
-          <button
-            type="button"
-            onClick={() => setPersistError(null)}
-            className="underline"
-          >
-            Dismiss
-          </button>
-        </div>
-      )}
-
-      {locked && !isTutor && (
-        <p className="mb-2 text-sm text-yellow-800">
-          Board locked by tutor — you can watch but not draw.
-        </p>
-      )}
-
-      {/* Toolbar: minimal, wraps cleanly on phones. */}
-      <div className="mb-2 flex flex-wrap items-center gap-1.5 text-sm">
-        {PEN_COLORS.map((c, i) => (
-          <button
-            key={c}
-            type="button"
-            title={`${colorLabels[i]} pen`}
-            aria-label={`${colorLabels[i]} pen`}
-            onClick={() => {
-              setTool("pen");
-              setPenColor(c);
-            }}
-            className={`h-7 w-7 rounded-full border-2 ${
-              tool === "pen" && penColor === c
-                ? "border-black ring-2 ring-black/30"
-                : "border-gray-300"
-            }`}
-            style={{ backgroundColor: c }}
-          />
-        ))}
-        <button
-          type="button"
-          className={toolbarBtn(tool === "pen" && penWidth === PEN_WIDTHS.thin)}
-          onClick={() => {
-            setTool("pen");
-            setPenWidth(PEN_WIDTHS.thin);
-          }}
-        >
-          Thin
-        </button>
-        <button
-          type="button"
-          className={toolbarBtn(tool === "pen" && penWidth === PEN_WIDTHS.thick)}
-          onClick={() => {
-            setTool("pen");
-            setPenWidth(PEN_WIDTHS.thick);
-          }}
-        >
-          Thick
-        </button>
-        <button
-          type="button"
-          className={toolbarBtn(tool === "eraser")}
-          onClick={() => setTool("eraser")}
-        >
-          Eraser
-        </button>
-        {isTutor && (
-          <button
-            type="button"
-            className={toolbarBtn(tool === "select")}
-            onClick={() => setTool("select")}
-          >
-            Review
-          </button>
-        )}
-        {isTutor && selection && (
-          <button
-            type="button"
-            className="border border-blue-600 bg-white px-2.5 py-1 text-blue-600"
-            onClick={dismissSelection}
-          >
-            Dismiss selection
-          </button>
-        )}
-        <button
-          type="button"
-          className={`${toolbarBtn(false)} disabled:opacity-40`}
-          disabled={locked && !isTutor}
-          onClick={handleUndo}
-        >
-          Undo
-        </button>
-        {isTutor && (
-          <button type="button" className={toolbarBtn(false)} onClick={handleClear}>
-            Clear
-          </button>
-        )}
-        {isTutor && (
-          <button
-            type="button"
-            className={toolbarBtn(locked)}
-            onClick={handleToggleLock}
-          >
-            {locked ? "Unlock board" : "Lock board"}
-          </button>
-        )}
-      </div>
-
-      {/* Fixed 16:10 aspect so every screen shows the same board. */}
+    <div className="room-dotted-bg relative flex h-full w-full items-center justify-center overflow-hidden select-none">
+      {/* Phase A: centred 16:10 board scaled to fit the viewport, with the warm
+          dotted background filling the entire screen. */}
       <div
-        className="board-overlay relative aspect-[16/10] w-full max-w-5xl border bg-white"
+        className="board-overlay relative rounded-2xl border border-[#EADFD3]/70"
+        style={{
+          width: "min(100vw, calc(100dvh * 1.6))",
+          height: "min(100dvh, calc(100vw / 1.6))",
+        }}
       >
         <canvas
           ref={canvasRef}
@@ -825,7 +812,7 @@ export default function Board({
             usable (pointer-events-none, no re-render of canvas content). */}
         {checkingRect && (
           <div
-            className={`pointer-events-none absolute z-10 rounded border border-blue-600 bg-blue-600 px-1.5 py-0.5 text-xs text-white ${
+            className={`pointer-events-none absolute z-10 rounded-full bg-[#B5532F] px-2.5 py-1 text-xs font-bold text-white shadow-sm ${
               checkingRect.y > 0.08 ? "-translate-y-full" : ""
             }`}
             style={{
@@ -842,6 +829,268 @@ export default function Board({
         <div className="pointer-events-none absolute inset-0 z-10">
           {children}
         </div>
+      </div>
+
+      {/* ---- Floating HUD (all panels sit over the full-screen canvas) ---- */}
+      <div className="pointer-events-none fixed inset-0 z-30">
+        {/* Top-left: Back, Subject · Form + Chapter, Role chip */}
+        <div className="floating-panel pointer-events-auto absolute left-4 top-4 flex items-center gap-3 rounded-2xl px-3 py-2">
+          <Link
+            href={isTutor ? "/dashboard" : "/vault"}
+            aria-label="Back"
+            className="flex h-8 w-8 items-center justify-center rounded-xl border border-[#EADFD3] bg-[#FFFDF9] text-sm font-bold text-[#3D3129] transition-colors hover:bg-[#F7EFE6]"
+          >
+            ←
+          </Link>
+          <div className="leading-tight">
+            <div className="text-sm font-extrabold text-[#2D241E]">
+              {roomSubject ?? "Chemistry"} · Form {roomForm ?? 4}
+            </div>
+            {roomChapter && (
+              <div className="max-w-[200px] truncate text-xs font-medium text-[#7C6D60]">
+                {roomChapter}
+              </div>
+            )}
+          </div>
+          <span className="rounded-full bg-[#F3EAE0] px-2.5 py-1 text-[11px] font-bold text-[#6E5C4D]">
+            {isTutor ? "Tutor view" : "Student view"}
+          </span>
+        </div>
+
+        {/* Top-centre: Primary toolbar */}
+        <div className="floating-panel pointer-events-auto absolute left-1/2 top-4 flex -translate-x-1/2 items-center gap-1 rounded-2xl px-2 py-1.5">
+          <button
+            type="button"
+            className={toolBtnClass(tool === "pen")}
+            onClick={() => setTool("pen")}
+          >
+            Pen
+          </button>
+          <button
+            type="button"
+            className={toolBtnClass(tool === "eraser")}
+            onClick={() => setTool("eraser")}
+          >
+            Eraser
+          </button>
+          <button
+            type="button"
+            disabled
+            title="Available in infinite canvas (Phase B)"
+            className="cursor-not-allowed rounded-xl px-3 py-1.5 text-xs font-bold text-[#B3A496]"
+          >
+            Hand
+          </button>
+          {isTutor && (
+            <button
+              type="button"
+              className={`rounded-xl px-3.5 py-1.5 text-xs font-bold text-white shadow-xs transition-colors ${
+                tool === "select"
+                  ? "bg-[#9E4524] ring-2 ring-[#B5532F]/35"
+                  : "bg-[#B5532F] hover:bg-[#9E4524]"
+              }`}
+              onClick={() => setTool("select")}
+            >
+              Review a step
+            </button>
+          )}
+          {isTutor && selection && (
+            <button
+              type="button"
+              className="rounded-xl border border-[#B5532F]/40 bg-[#FDF2EC] px-2.5 py-1.5 text-xs font-bold text-[#B5532F] transition-colors hover:bg-[#F9E7DF]"
+              onClick={dismissSelection}
+            >
+              Dismiss
+            </button>
+          )}
+          <div className="mx-0.5 h-5 w-px bg-[#EADFD3]" />
+          <button
+            type="button"
+            disabled={(locked && !isTutor) || !canUndo}
+            className="rounded-xl px-2.5 py-1.5 text-xs font-bold text-[#3D3129] transition-colors hover:bg-[#F5ECE2] disabled:cursor-default disabled:text-[#B8A99B] disabled:hover:bg-transparent"
+            onClick={() => void handleUndo()}
+          >
+            Undo
+          </button>
+          <button
+            type="button"
+            disabled={(locked && !isTutor) || !canRedo}
+            className="rounded-xl px-2.5 py-1.5 text-xs font-bold text-[#3D3129] transition-colors hover:bg-[#F5ECE2] disabled:cursor-default disabled:text-[#B8A99B] disabled:hover:bg-transparent"
+            onClick={() => void handleRedo()}
+          >
+            Redo
+          </button>
+        </div>
+
+        {/* Top-right: Student count chip, Copy room link, Log out */}
+        <div className="floating-panel pointer-events-auto absolute right-4 top-4 flex items-center gap-2 rounded-2xl px-3 py-1.5">
+          {isTutor && (
+            <span className="rounded-full bg-[#F3EAE0] px-2.5 py-1 text-xs font-semibold text-[#6E5C4D]">
+              {studentCount} student{studentCount === 1 ? "" : "s"} joined
+            </span>
+          )}
+          {isTutor && <CopyLinkButton roomId={roomId} variant="floating" />}
+          <LogoutButton className="rounded-xl px-2.5 py-1.5 text-xs font-bold text-[#5C4E43] transition-colors hover:bg-[#F5ECE2] hover:text-[#2D241E]" />
+        </div>
+
+        {/* Status banners (non-blocking, below top-centre toolbar) */}
+        {(persistError || statusBanners) && (
+          <div className="absolute left-1/2 top-20 flex -translate-x-1/2 flex-col items-center gap-2">
+            {persistError && (
+              <div className="pointer-events-auto flex items-center gap-3 rounded-xl border border-[#E08A7A] bg-[#FDECE8] px-3.5 py-2 text-xs font-medium text-[#A63320] shadow-sm">
+                <span>{persistError}</span>
+                <button
+                  type="button"
+                  onClick={() => setPersistError(null)}
+                  className="font-bold underline"
+                >
+                  Dismiss
+                </button>
+              </div>
+            )}
+            {statusBanners}
+          </div>
+        )}
+
+        {/* Left panel: Colour dots & Thin / Thick */}
+        <div className="floating-panel pointer-events-auto absolute left-4 top-24 flex flex-col gap-3 rounded-2xl p-3">
+          <div>
+            <div className="mb-2 text-[11px] font-bold text-[#8A7766]">
+              Colour
+            </div>
+            <div className="flex items-center gap-2">
+              {PEN_COLORS.map((c, i) => {
+                const selected = tool === "pen" && penColor === c;
+                return (
+                  <button
+                    key={c}
+                    type="button"
+                    title={`${colorLabels[i]} pen`}
+                    aria-label={`${colorLabels[i]} pen`}
+                    onClick={() => {
+                      setTool("pen");
+                      setPenColor(c);
+                    }}
+                    className={`h-6 w-6 rounded-full transition-transform ${
+                      selected
+                        ? "scale-105 ring-2 ring-[#2D241E] ring-offset-2 ring-offset-[#FFFDF9]"
+                        : "hover:scale-105"
+                    }`}
+                    style={{ backgroundColor: c }}
+                  />
+                );
+              })}
+            </div>
+          </div>
+          <div>
+            <div className="mb-2 text-[11px] font-bold text-[#8A7766]">
+              Thickness
+            </div>
+            <div className="flex items-center gap-1.5">
+              <button
+                type="button"
+                className={`rounded-xl border px-2.5 py-1 text-xs font-bold transition-colors ${
+                  tool === "pen" && penWidth === PEN_WIDTHS.thin
+                    ? "border-[#B5532F] bg-[#FDF2EC] text-[#B5532F]"
+                    : "border-[#EADFD3] bg-[#FFFDF9] text-[#5C4E43] hover:bg-[#F7EFE6]"
+                }`}
+                onClick={() => {
+                  setTool("pen");
+                  setPenWidth(PEN_WIDTHS.thin);
+                }}
+              >
+                Thin
+              </button>
+              <button
+                type="button"
+                className={`rounded-xl border px-2.5 py-1 text-xs font-bold transition-colors ${
+                  tool === "pen" && penWidth === PEN_WIDTHS.thick
+                    ? "border-[#B5532F] bg-[#FDF2EC] text-[#B5532F]"
+                    : "border-[#EADFD3] bg-[#FFFDF9] text-[#5C4E43] hover:bg-[#F7EFE6]"
+                }`}
+                onClick={() => {
+                  setTool("pen");
+                  setPenWidth(PEN_WIDTHS.thick);
+                }}
+              >
+                Thick
+              </button>
+            </div>
+          </div>
+        </div>
+
+        {/* Bottom-left: Zoom controls (inactive until Phase B) */}
+        <div
+          className="floating-panel pointer-events-auto absolute bottom-4 left-4 flex items-center gap-1 rounded-2xl px-2.5 py-1.5 text-xs"
+          title="Zoom & Fit to content available in Phase B"
+        >
+          <button
+            type="button"
+            disabled
+            aria-label="Zoom out"
+            className="cursor-not-allowed rounded-lg px-2 py-1 font-bold text-[#B3A496]"
+          >
+            −
+          </button>
+          <span className="min-w-[42px] text-center font-bold text-[#8A7766]">
+            100%
+          </span>
+          <button
+            type="button"
+            disabled
+            aria-label="Zoom in"
+            className="cursor-not-allowed rounded-lg px-2 py-1 font-bold text-[#B3A496]"
+          >
+            +
+          </button>
+          <div className="mx-1 h-4 w-px bg-[#EADFD3]" />
+          <button
+            type="button"
+            disabled
+            className="cursor-not-allowed rounded-lg px-2 py-1 font-bold text-[#B3A496]"
+          >
+            Fit to content
+          </button>
+        </div>
+
+        {/* Bottom-centre: Tutor screen-share pill / Student locked pill */}
+        <div className="absolute bottom-4 left-1/2 flex -translate-x-1/2 flex-col items-center gap-1.5">
+          {locked && !isTutor && (
+            <div className="pointer-events-auto rounded-full border border-[#EBD6BE] bg-[#FDF2E6] px-3.5 py-1.5 text-xs font-semibold text-[#9A6338] shadow-xs">
+              Board locked by tutor — you can watch but not draw.
+            </div>
+          )}
+          {isTutor && (
+            <div className="pointer-events-auto rounded-full border border-[#EBD6BE] bg-[#FDF2E6] px-3.5 py-1.5 text-xs font-semibold text-[#9A6338] shadow-xs">
+              Don&apos;t screen-share this tab
+            </div>
+          )}
+        </div>
+
+        {/* Bottom-right (tutor only): Lock board, Clear */}
+        {isTutor && (
+          <div className="floating-panel pointer-events-auto absolute bottom-4 right-4 flex items-center gap-1.5 rounded-2xl px-2.5 py-1.5">
+            <button
+              type="button"
+              className={`rounded-xl px-3 py-1.5 text-xs font-bold transition-colors ${
+                locked
+                  ? "bg-[#FDF2EC] text-[#B5532F]"
+                  : "text-[#3D3129] hover:bg-[#F5ECE2]"
+              }`}
+              onClick={handleToggleLock}
+            >
+              {locked ? "Unlock board" : "Lock board"}
+            </button>
+            <div className="h-4 w-px bg-[#EADFD3]" />
+            <button
+              type="button"
+              className="rounded-xl px-3 py-1.5 text-xs font-bold text-[#B5532F] transition-colors hover:bg-[#FDF2EC]"
+              onClick={handleClear}
+            >
+              Clear
+            </button>
+          </div>
+        )}
       </div>
     </div>
   );

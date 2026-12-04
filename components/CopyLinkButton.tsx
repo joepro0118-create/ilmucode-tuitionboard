@@ -2,7 +2,13 @@
 
 import { useState } from "react";
 
-export default function CopyLinkButton({ roomId }: { roomId: string }) {
+export default function CopyLinkButton({
+  roomId,
+  variant = "default",
+}: {
+  roomId: string;
+  variant?: "default" | "floating";
+}) {
   const [copied, setCopied] = useState(false);
 
   async function handleCopy() {
@@ -16,6 +22,18 @@ export default function CopyLinkButton({ roomId }: { roomId: string }) {
       setCopied(false);
       window.prompt("Copy this room link:", url);
     }
+  }
+
+  if (variant === "floating") {
+    return (
+      <button
+        type="button"
+        onClick={handleCopy}
+        className="rounded-xl border border-[#EADFD3] bg-[#FFFDF9] px-3 py-1.5 text-xs font-semibold text-[#2D241E] transition-colors hover:bg-[#F7EFE6]"
+      >
+        {copied ? "Copied!" : "Copy room link"}
+      </button>
+    );
   }
 
   return (

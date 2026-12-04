@@ -1,1 +1,13 @@
 @import "tailwindcss";
+
+.room-dotted-bg {
+  background-color: #FBF6EF;
+  background-image: radial-gradient(#DFD3C3 1.25px, transparent 1.25px);
+  background-size: 24px 24px;
+}
+
+.floating-panel {
+  background-color: #FFFDF9;
+  border: 1px solid #EADFD3;
+  box-shadow: 0 6px 24px rgba(100, 70, 45, 0.08), 0 1px 3px rgba(100, 70, 45, 0.05);
+}

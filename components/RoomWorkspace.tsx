@@ -524,41 +524,41 @@ export default function RoomWorkspace({
   const ringItems = isTutor ? notes : studentNoteItems;
 
   return (
-    <div className="w-full max-w-5xl">
-      {/* Tutor-only reminder (never rendered for students). */}
-      {isTutor && (
-        <p className="mb-2 border border-yellow-400 bg-yellow-50 px-2 py-1 text-xs text-yellow-800">
-          Don&apos;t screen-share this tab.
-        </p>
-      )}
-
-      {reviewError && (
-        <p className="mb-2 border border-red-500 bg-red-50 px-2 py-1 text-sm text-red-700">
-          {reviewError}
-        </p>
-      )}
-      {shareError && (
-        <p className="mb-2 border border-red-500 bg-red-50 px-2 py-1 text-sm text-red-700">
-          {shareError}
-        </p>
-      )}
-      {vaultNotice && (
-        <p className="mb-2 border border-gray-400 bg-gray-50 px-2 py-1 text-xs text-gray-700">
-          {vaultNotice}
-        </p>
-      )}
-      {vaultSaveError && (
-        <p className="mb-2 border border-red-500 bg-red-50 px-2 py-1 text-sm text-red-700">
-          {vaultSaveError}
-        </p>
-      )}
-
+    <div className="relative h-full w-full overflow-hidden">
       <Board
         roomId={roomId}
         userId={userId}
         isTutor={isTutor}
         initialLocked={initialLocked}
         initialOps={initialOps}
+        roomSubject={roomSubject}
+        roomForm={roomForm}
+        roomChapter={roomChapter}
+        studentCount={students.length}
+        statusBanners={
+          <>
+            {reviewError && (
+              <div className="pointer-events-auto rounded-xl border border-[#E08A7A] bg-[#FDECE8] px-3.5 py-2 text-xs font-medium text-[#A63320] shadow-sm">
+                {reviewError}
+              </div>
+            )}
+            {shareError && (
+              <div className="pointer-events-auto rounded-xl border border-[#E08A7A] bg-[#FDECE8] px-3.5 py-2 text-xs font-medium text-[#A63320] shadow-sm">
+                {shareError}
+              </div>
+            )}
+            {vaultNotice && (
+              <div className="pointer-events-auto rounded-xl border border-[#B9D3BE] bg-[#E8F4EB] px-3.5 py-2 text-xs font-semibold text-[#2F6842] shadow-sm">
+                {vaultNotice}
+              </div>
+            )}
+            {vaultSaveError && (
+              <div className="pointer-events-auto rounded-xl border border-[#E08A7A] bg-[#FDECE8] px-3.5 py-2 text-xs font-medium text-[#A63320] shadow-sm">
+                {vaultSaveError}
+              </div>
+            )}
+          </>
+        }
         onReviewSelect={isTutor ? handleReviewSelect : undefined}
         checkingRect={isTutor && checking ? selectedRect : null}
         onSharedNote={isTutor ? undefined : handleSharedNote}
@@ -568,22 +568,22 @@ export default function RoomWorkspace({
           isTutor ? registerChannelActions : undefined
         }
       >
-        {/* Board rings: dashed for private, solid for shared. Clicking a ring
-            reopens/expands its note if minimised. */}
+        {/* Board rings: dashed terracotta for private, solid sage for shared.
+            Clicking a ring reopens/expands its note if minimised. */}
         {ringItems.map((item) => (
           <button
             key={`ring-${item.id}`}
             type="button"
             tabIndex={item.minimized ? 0 : -1}
             aria-label={`Highlight: ${item.result.title}`}
-            className={`absolute z-10 rounded-md border-2 ${
+            className={`absolute z-10 rounded-xl border-2 ${
               item.minimized
                 ? "pointer-events-auto cursor-pointer"
                 : "pointer-events-none"
             } ${
               item.shared
-                ? "border-blue-600 border-solid"
-                : "border-gray-500 border-dashed"
+                ? "border-[#7FA488] border-solid"
+                : "border-[#B5532F]/80 border-dashed"
             }`}
             style={{
               left: `${item.rect.x * 100}%`,
@@ -591,8 +591,8 @@ export default function RoomWorkspace({
               width: `${item.rect.w * 100}%`,
               height: `${item.rect.h * 100}%`,
               background: item.shared
-                ? "rgba(37, 99, 235, 0.06)"
-                : "rgba(107, 114, 128, 0.06)",
+                ? "rgba(127, 164, 136, 0.10)"
+                : "rgba(181, 83, 47, 0.08)",
             }}
             onClick={(e) => {
               e.stopPropagation();

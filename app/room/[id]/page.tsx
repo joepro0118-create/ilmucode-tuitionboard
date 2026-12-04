@@ -1,8 +1,6 @@
 import Link from "next/link";
 import { notFound, redirect } from "next/navigation";
 import { createClient } from "@/lib/supabase/server";
-import LogoutButton from "@/components/LogoutButton";
-import CopyLinkButton from "@/components/CopyLinkButton";
 import RoomWorkspace from "@/components/RoomWorkspace";
 import { isBoardOp } from "@/lib/board-types";
 import type { BoardOp } from "@/lib/board-types";
@@ -71,7 +69,6 @@ export default async function RoomPage({
       );
   }
 
-  let studentCount = 0;
   let students: RoomStudent[] = [];
   if (isOwnerTutor) {
     // Joined students (most recent first) with profile names for the
@@ -86,7 +83,6 @@ export default async function RoomPage({
       studentId: row.student_id,
       name: (row.profiles as { name?: string } | null)?.name ?? "Student",
     }));
-    studentCount = students.length;
   }
 
   // Load the full board for late joiners / refreshes (replayed client-side
@@ -113,29 +109,7 @@ export default async function RoomPage({
     .filter(isSharedNote);
 
   return (
-    <main className="p-4">
-      <div className="mb-2 flex items-center justify-between gap-2 text-sm">
-        <Link
-          href={isOwnerTutor ? "/dashboard" : "/vault"}
-          className="underline"
-        >
-          ← Back
-        </Link>
-        <LogoutButton />
-      </div>
-
-      <h1 className="mb-1 text-xl font-bold">
-        {room.subject} · Form {room.form} · {room.chapter}
-      </h1>
-      <p className="mb-4 text-sm">
-        {isOwnerTutor
-          ? `Tutor view · ${studentCount} student${studentCount === 1 ? "" : "s"} joined`
-          : "Student view · Joined"}
-        {room.locked ? " · board locked" : ""}
-      </p>
-
-      {isOwnerTutor && <CopyLinkButton roomId={room.id} />}
-
+    <main className="h-dvh w-screen overflow-hidden bg-[#FBF6EF]">
       <RoomWorkspace
         roomId={room.id}
         userId={user.id}

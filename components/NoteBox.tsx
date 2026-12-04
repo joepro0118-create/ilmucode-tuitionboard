@@ -19,16 +19,16 @@ const MAX_W = 480;
 const MIN_H = 120;
 const MAX_H = 420;
 
-const VERDICT_ICON: Record<ReviewVerdict, string> = {
-  correct: "✓",
-  possible_mistake: "⚠",
-  not_sure: "?",
+const VERDICT_LABEL: Record<ReviewVerdict, string> = {
+  correct: "Looks right",
+  possible_mistake: "Possible mistake",
+  not_sure: "Not sure",
 };
 
-const VERDICT_ICON_CLASS: Record<ReviewVerdict, string> = {
-  correct: "text-green-700",
-  possible_mistake: "text-red-600",
-  not_sure: "text-gray-500",
+const VERDICT_PILL_CLASS: Record<ReviewVerdict, string> = {
+  correct: "bg-[#E5F2E8] text-[#2F6842]",
+  possible_mistake: "bg-[#FBE2DC] text-[#B03A24]",
+  not_sure: "bg-[#EFE7DD] text-[#6B5D52]",
 };
 
 function EyeSlashIcon() {
@@ -238,17 +238,13 @@ export default function NoteBox({
   const sharedStyle = shared;
   const minimized = note.minimized;
 
-  const containerClass = minimized
-    ? sharedStyle
-      ? "border-2 border-solid border-blue-600 bg-white"
-      : "border-2 border-dashed border-gray-500 bg-white/85 backdrop-blur-xs"
-    : sharedStyle
-      ? "border-2 border-solid border-blue-600 bg-white"
-      : "border-2 border-dashed border-gray-500 bg-white/85 backdrop-blur-xs";
+  const containerClass = sharedStyle
+    ? "rounded-2xl border-2 border-solid border-[#7FA488] bg-[#FFFDF9] shadow-[0_8px_28px_rgba(65,95,72,0.12)]"
+    : "rounded-2xl border-2 border-dashed border-[#E0A070] bg-[#FFF1E3] shadow-[0_8px_28px_rgba(140,80,35,0.12)]";
 
   return (
     <div
-      className={`pointer-events-auto absolute z-20 flex flex-col overflow-hidden text-sm shadow-md ${containerClass}`}
+      className={`pointer-events-auto absolute z-20 flex flex-col overflow-hidden text-sm text-[#2D241E] ${containerClass}`}
       style={{
         left: `${Math.min(0.9, Math.max(0, note.x)) * 100}%`,
         top: `${Math.min(0.9, Math.max(0, note.y)) * 100}%`,
@@ -263,22 +259,56 @@ export default function NoteBox({
       role="article"
       aria-label={sharedStyle ? "Shared note" : "Private note"}
     >
-      {/* Label */}
-      <div className="flex items-center gap-1 bg-black/5 px-1.5 py-0.5 text-[11px] text-gray-600">
+      {/* Top status bar */}
+      <div className="flex items-center justify-between gap-2 px-3.5 pt-2.5 pb-1 text-[11px]">
         {sharedStyle ? (
-          <span className="font-semibold text-blue-700">Shared</span>
+          <span className="inline-flex items-center rounded-full bg-[#E5F2E8] px-2.5 py-0.5 text-[11px] font-bold text-[#2F6842]">
+            Shared
+          </span>
         ) : (
-          <span className="flex items-center gap-1">
+          <span className="flex items-center gap-1.5 font-medium text-[#8C6A4F]">
             <EyeSlashIcon />
             Only you can see this
           </span>
         )}
+        <div className="flex items-center gap-1">
+          <button
+            type="button"
+            title={minimized ? "Expand note" : "Minimise note"}
+            aria-label={minimized ? "Expand note" : "Minimise note"}
+            className="shrink-0 rounded-lg px-1.5 py-0.5 text-xs leading-none text-[#7C6D60] transition-colors hover:bg-black/5 hover:text-[#2D241E]"
+            onPointerDown={stop}
+            onPointerUp={stop}
+            onClick={(e) => {
+              stop(e);
+              onLocalChange(note.id, { minimized: !minimized });
+            }}
+          >
+            {minimized ? "▣" : "—"}
+          </button>
+          {isTutor && (
+            <button
+              type="button"
+              title="Delete note"
+              aria-label="Delete note"
+              className="shrink-0 rounded-lg px-1.5 py-0.5 text-xs leading-none text-[#A3523B] transition-colors hover:bg-[#B5532F]/10"
+              onPointerDown={stop}
+              onPointerUp={stop}
+              onClick={(e) => {
+                stop(e);
+                onDismiss(note);
+              }}
+            >
+              ×
+            </button>
+          )}
+        </div>
       </div>
 
       {/* Title bar (drag handle) */}
       <div
         ref={titleBarRef}
-        className={`flex items-center gap-1.5 border-b border-gray-200 px-2 py-1 font-semibold select-none ${
+        className={`flex items-center gap-2 px-3.5 pb-2 pt-0.5 select-none ${
           dragging ? "cursor-grabbing" : "cursor-grab"
         }`}
         onPointerDown={handleTitlePointerDown}
@@ -286,62 +316,34 @@ export default function NoteBox({
         onPointerUp={handleTitlePointerUp}
         onPointerCancel={handleTitlePointerUp}
       >
-        <span
-          className={`shrink-0 leading-none ${VERDICT_ICON_CLASS[note.result.verdict]}`}
-          aria-hidden="true"
-        >
-          {VERDICT_ICON[note.result.verdict]}
+        <span className="min-w-0 flex-1 truncate text-[15px] font-extrabold text-[#2D241E]">
+          {note.result.title}
         </span>
-        <span className="truncate">{note.result.title}</span>
-        <span className="flex-1" />
-        <button
-          type="button"
-          title={minimized ? "Expand note" : "Minimise note"}
-          aria-label={minimized ? "Expand note" : "Minimise note"}
-          className="shrink-0 rounded px-1 leading-none hover:bg-black/10"
-          onPointerDown={stop}
-          onPointerUp={stop}
-          onClick={(e) => {
-            stop(e);
-            onLocalChange(note.id, { minimized: !minimized });
-          }}
+        <span
+          className={`shrink-0 rounded-full px-2 py-0.5 text-[11px] font-semibold ${VERDICT_PILL_CLASS[note.result.verdict]}`}
         >
-          {minimized ? "▣" : "—"}
-        </button>
-        {isTutor && (
-          <button
-            type="button"
-            title="Delete note"
-            aria-label="Delete note"
-            className="shrink-0 rounded px-1 leading-none text-red-600 hover:bg-red-50"
-            onPointerDown={stop}
-            onPointerUp={stop}
-            onClick={(e) => {
-              stop(e);
-              onDismiss(note);
-            }}
-          >
-            ×
-          </button>
-        )}
+          {VERDICT_LABEL[note.result.verdict]}
+        </span>
       </div>
 
       {/* Body */}
       {!minimized && (
-        <div className="flex min-h-0 flex-1 flex-col overflow-y-auto px-2 py-1.5">
+        <div className="flex min-h-0 flex-1 flex-col overflow-y-auto px-3.5 pb-2.5">
           {isTutor && note.result.transcription && (
-            <div className="mb-2">
-              <p className="text-[11px] text-gray-500">
-                What the AI read. AI can misread handwriting. Check this first.
+            <div className="mb-2.5">
+              <p className="text-[11px] leading-snug text-[#8A7766]">
+                What the AI read. It can misread handwriting, so check this first.
               </p>
-              <pre className="mt-0.5 whitespace-pre-wrap border bg-gray-50 p-1.5 text-xs">
+              <pre className="mt-1.5 whitespace-pre-wrap rounded-xl bg-[#F3E6D8]/80 px-2.5 py-2 font-mono text-[11px] leading-relaxed text-[#3D3129]">
                 {note.result.transcription}
               </pre>
             </div>
           )}
-          <p className="whitespace-pre-wrap text-sm">{note.result.explanation}</p>
+          <p className="whitespace-pre-wrap text-[13px] leading-relaxed text-[#3D3129]">
+            {note.result.explanation}
+          </p>
           {isTutor && note.result.mistake_type && (
-            <span className="mt-2 inline-block w-fit border border-gray-400 bg-gray-100 px-1.5 py-0.5 text-[11px] text-gray-700">
+            <span className="mt-2.5 inline-block w-fit rounded-full bg-[#EFE3D6] px-2.5 py-0.5 text-[11px] font-semibold text-[#6E5C4D]">
               {note.result.mistake_type}
             </span>
           )}
@@ -350,11 +352,11 @@ export default function NoteBox({
 
       {/* Tutor actions */}
       {!minimized && isTutor && (
-        <div className="flex flex-wrap gap-1.5 border-t border-gray-200 px-2 py-1.5">
+        <div className="flex items-center gap-2 px-3.5 pb-3 pt-1">
           <button
             type="button"
             disabled={shared || sharing}
-            className="border border-blue-600 bg-blue-600 px-2 py-0.5 text-xs text-white disabled:cursor-default disabled:border-gray-300 disabled:bg-gray-100 disabled:text-gray-500"
+            className="flex-1 rounded-xl bg-[#B5532F] px-3 py-1.5 text-xs font-bold text-white shadow-xs transition-colors hover:bg-[#9E4524] disabled:cursor-default disabled:bg-[#E5F2E8] disabled:text-[#2F6842] disabled:shadow-none"
             onPointerDown={stop}
             onPointerUp={stop}
             onClick={(e) => {
@@ -363,18 +365,6 @@ export default function NoteBox({
             }}
           >
             {sharing ? "Sharing..." : shared ? "Shared" : "Share to student"}
-          </button>
-          <button
-            type="button"
-            className="border border-gray-400 bg-white px-2 py-0.5 text-xs text-gray-700"
-            onPointerDown={stop}
-            onPointerUp={stop}
-            onClick={(e) => {
-              stop(e);
-              onDismiss(note);
-            }}
-          >
-            Dismiss
           </button>
           <button
             type="button"
@@ -389,7 +379,7 @@ export default function NoteBox({
                 ? "Only available for newly reviewed steps"
                 : undefined
             }
-            className="border border-gray-400 bg-white px-2 py-0.5 text-xs text-gray-700 disabled:cursor-default disabled:border-gray-300 disabled:bg-gray-100 disabled:text-gray-500"
+            className="rounded-xl border border-[#E4D6C8] bg-[#FFFDF9] px-3 py-1.5 text-xs font-semibold text-[#3D3129] transition-colors hover:bg-[#F7EFE6] disabled:cursor-default disabled:border-[#EADFD3] disabled:bg-[#F5EDE4] disabled:text-[#9A8B7C]"
             onPointerDown={stop}
             onPointerUp={stop}
             onClick={(e) => {
@@ -401,10 +391,22 @@ export default function NoteBox({
             }}
           >
             {note.savedToVault
-              ? "Saved to Vault"
+              ? "Saved"
               : vaultOpen
                 ? "Saving..."
                 : "Save to Vault"}
+          </button>
+          <button
+            type="button"
+            className="rounded-xl px-2 py-1.5 text-xs font-semibold text-[#6E5C4D] transition-colors hover:bg-black/5 hover:text-[#2D241E]"
+            onPointerDown={stop}
+            onPointerUp={stop}
+            onClick={(e) => {
+              stop(e);
+              onDismiss(note);
+            }}
+          >
+            Dismiss
           </button>
         </div>
       )}
@@ -413,21 +415,21 @@ export default function NoteBox({
           actions row and scrolls with the note body so all fields stay
           reachable on small screens. */}
       {!minimized && isTutor && vaultOpen && (
-        <div className="flex max-h-[60%] shrink-0 flex-col gap-1.5 overflow-y-auto border-t border-gray-300 bg-gray-50 px-2 py-1.5 text-xs">
+        <div className="flex max-h-[60%] shrink-0 flex-col gap-2 overflow-y-auto border-t border-[#EADFD3] bg-[#FFFDF9]/95 px-3.5 py-2.5 text-xs">
           {/* Student selector */}
           {students.length === 0 ? (
-            <p className="text-gray-600">
+            <p className="text-[#7C6D60]">
               No student has joined this room yet.
             </p>
           ) : students.length === 1 ? (
-            <p className="text-gray-600">
-              Saving for: <span className="font-semibold">{students[0].name}</span>
+            <p className="text-[#7C6D60]">
+              Saving for: <span className="font-bold text-[#2D241E]">{students[0].name}</span>
             </p>
           ) : (
-            <label className="flex items-center gap-1">
-              <span className="shrink-0 text-gray-600">Saving for:</span>
+            <label className="flex items-center gap-1.5">
+              <span className="shrink-0 font-medium text-[#7C6D60]">Saving for:</span>
               <select
-                className="min-w-0 flex-1 border border-gray-400 bg-white px-1 py-0.5"
+                className="min-w-0 flex-1 rounded-lg border border-[#DFD2C3] bg-white px-2 py-1 text-[#2D241E]"
                 value={vaultStudentId}
                 onChange={(e) => setVaultStudentId(e.target.value)}
               >
@@ -441,20 +443,20 @@ export default function NoteBox({
           )}
 
           {/* Editable note (pre-filled with title + explanation) */}
-          <label className="flex flex-col gap-0.5">
-            <span className="text-gray-600">Note (editable):</span>
+          <label className="flex flex-col gap-1">
+            <span className="font-medium text-[#7C6D60]">Note (editable):</span>
             <textarea
-              className="min-h-16 w-full resize-y border border-gray-400 bg-white px-1 py-0.5"
+              className="min-h-16 w-full resize-y rounded-lg border border-[#DFD2C3] bg-white px-2 py-1.5 text-[#2D241E]"
               value={vaultNoteText}
               onChange={(e) => setVaultNoteText(e.target.value)}
             />
           </label>
 
           {/* Chapter selector */}
-          <label className="flex items-center gap-1">
-            <span className="shrink-0 text-gray-600">Chapter:</span>
+          <label className="flex items-center gap-1.5">
+            <span className="shrink-0 font-medium text-[#7C6D60]">Chapter:</span>
             <select
-              className="min-w-0 flex-1 border border-gray-400 bg-white px-1 py-0.5"
+              className="min-w-0 flex-1 rounded-lg border border-[#DFD2C3] bg-white px-2 py-1 text-[#2D241E]"
               value={vaultChapter}
               onChange={(e) => setVaultChapter(e.target.value)}
             >
@@ -469,7 +471,7 @@ export default function NoteBox({
             note.result.chapter_guess !== vaultChapter && (
               <button
                 type="button"
-                className="w-fit border border-blue-600 bg-white px-1.5 py-0.5 text-blue-700"
+                className="w-fit rounded-lg border border-[#B5532F]/40 bg-[#FDF2EC] px-2 py-0.5 font-semibold text-[#B5532F] hover:bg-[#F9E7DF]"
                 onClick={() => setVaultChapter(note.result.chapter_guess!)}
                 onPointerDown={stop}
                 onPointerUp={stop}
@@ -479,16 +481,16 @@ export default function NoteBox({
             )}
 
           {saveToVaultError && (
-            <p className="border border-red-500 bg-red-50 px-1.5 py-0.5 text-red-700">
+            <p className="rounded-lg border border-[#E08A7A] bg-[#FDECE8] px-2 py-1 text-[#A63320]">
               {saveToVaultError}
             </p>
           )}
 
-          <div className="flex gap-1.5">
+          <div className="flex gap-2">
             <button
               type="button"
               disabled={students.length === 0 || !vaultStudentId || savingToVault}
-              className="border border-blue-600 bg-blue-600 px-2 py-0.5 text-white disabled:cursor-default disabled:border-gray-300 disabled:bg-gray-100 disabled:text-gray-500"
+              className="rounded-xl bg-[#B5532F] px-3 py-1 font-bold text-white transition-colors hover:bg-[#9E4524] disabled:cursor-default disabled:bg-[#E8DDD1] disabled:text-[#9A8B7C]"
               onPointerDown={stop}
               onPointerUp={stop}
               onClick={(e) => {
@@ -501,7 +503,7 @@ export default function NoteBox({
             <button
               type="button"
               disabled={savingToVault}
-              className="border border-gray-400 bg-white px-2 py-0.5 text-gray-700 disabled:opacity-50"
+              className="rounded-xl border border-[#DFD2C3] bg-white px-3 py-1 font-semibold text-[#5C4E43] transition-colors hover:bg-[#F7EFE6] disabled:opacity-50"
               onPointerDown={stop}
               onPointerUp={stop}
               onClick={(e) => {
@@ -521,7 +523,7 @@ export default function NoteBox({
           className="absolute bottom-0 right-0 h-4 w-4 cursor-nwse-resize"
           style={{
             background:
-              "linear-gradient(135deg, transparent 0 50%, rgba(107,114,128,0.7) 50% 100%)",
+              "linear-gradient(135deg, transparent 0 55%, rgba(160,120,85,0.45) 55% 100%)",
           }}
           onPointerDown={handleResizePointerDown}
           onPointerMove={handleResizePointerMove}
