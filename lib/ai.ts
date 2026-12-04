@@ -43,20 +43,30 @@ const VALID_MISTAKE_TYPES = new Set<MistakeType>([
   "other",
 ]);
 
-function buildSystemPrompt(subject: string): string {
-  return `You are a careful SPM ${subject} tutor's assistant. Read the student's handwritten working and check it.
-Transcribe what is written exactly, including mistakes, before judging. Do not silently correct the working.
-If any part is unclear, or you are not confident, return "not_sure".
-Do not invent errors in correct working.
-Mention the missing SPM keyword when relevant.
-Verdict consistency:
-- If your explanation says a line is wrong, points out an error, or gives a correction, verdict MUST be "possible_mistake".
-- If verdict is "not_sure", explanation must say what is unclear (e.g. unclear handwriting), NOT give a correction.
-- Include "chapter_guess" ONLY when the working clearly belongs to a specific SPM ${subject} chapter; otherwise omit it.
+const OCR_SYSTEM_PROMPT = `You are a literal handwriting OCR transcriber.
+Transcribe ONLY the exact characters, words, numbers, symbols, or equations visibly written in the image.
+Format as numbered lines (1., 2., ...). Use plain text for formulae (e.g. H2O) and -> for arrows.
+If the image is blank or contains no readable handwriting, reply with exactly: [blank]
+If a word, symbol, or line is illegible or just scribbles, write [unclear] for that part.
+NEVER guess, invent, or complete equations or text that are not visibly written in the image.
+Return ONLY the transcription text, with no commentary or markdown fences.`;
+
+function buildCheckerSystemPrompt(subject: string): string {
+  return `You are a careful SPM ${subject} tutor's assistant. You are given a literal OCR transcription of a student's handwritten whiteboard selection. Check the working.
+Rules:
+- Copy the provided transcription into "transcription" verbatim. Never invent, rewrite, or silently correct the transcription.
+- If the transcription is blank, mostly [unclear], random words/greetings (e.g. "Hello"), doodles, or NOT ${subject} working that can be verified, you MUST return verdict "not_sure", explain briefly what was seen (e.g. not ${subject} working), and omit "chapter_guess" and "mistake_type".
+- If any line has an error (e.g. unbalanced chemical equation, wrong formula, calculation error, wrong unit, concept error, or missing SPM keyword), verdict MUST be "possible_mistake" and explanation must name the line number that is wrong.
+- Do not invent errors in correct working.
+- Mention the missing SPM keyword when relevant.
+- Verdict consistency:
+  - If your explanation says a line is wrong, points out an error, or gives a correction, verdict MUST be "possible_mistake".
+  - If verdict is "not_sure", explanation must say what is unclear or why it cannot be verified, NOT give a correction.
+  - Include "chapter_guess" ONLY when the working clearly belongs to a specific SPM ${subject} chapter; otherwise omit it.
 
 Return JSON only (no markdown fences, no extra text) with this exact shape:
 {
-  "transcription": "numbered lines, formulae as plain text like H2O, arrows as ->, unreadable parts as [unclear]",
+  "transcription": "exact transcription provided",
   "verdict": "correct" | "possible_mistake" | "not_sure",
   "title": "short summary title",
   "explanation": "max 2 lines, name the line number that is wrong",
@@ -79,9 +89,14 @@ function stripCodeFences(raw: string): string {
   return match ? match[1].trim() : trimmed;
 }
 
+function isBlankTranscription(transcription: string): boolean {
+  const trimmed = transcription.trim();
+  return !trimmed || /^\[blank\]$/i.test(trimmed);
+}
+
 function isMostlyUnclear(transcription: string): boolean {
   const trimmed = transcription.trim();
-  if (!trimmed) return true;
+  if (isBlankTranscription(trimmed)) return true;
 
   const unclearMatches = trimmed.match(/\[unclear\]/gi) ?? [];
   if (unclearMatches.length === 0) return false;
@@ -135,19 +150,24 @@ function fallbackNotSure(
   };
 }
 
-function parseAndValidateReview(rawContent: string): ReviewResult {
+function parseAndValidateReview(
+  rawContent: string,
+  ocrTranscription?: string
+): ReviewResult {
   let parsed: unknown;
   try {
     parsed = JSON.parse(stripCodeFences(rawContent));
   } catch {
     return fallbackNotSure(
-      "AI response was not valid JSON; please review this step manually."
+      "AI response was not valid JSON; please review this step manually.",
+      ocrTranscription ?? ""
     );
   }
 
   if (!parsed || typeof parsed !== "object" || Array.isArray(parsed)) {
     return fallbackNotSure(
-      "AI response had an unexpected format; please review this step manually."
+      "AI response had an unexpected format; please review this step manually.",
+      ocrTranscription ?? ""
     );
   }
 
@@ -158,12 +178,14 @@ function parseAndValidateReview(rawContent: string): ReviewResult {
     : typeof obj.transcription === "string"
       ? obj.transcription
       : "";
-  const transcription = rawTranscription.trim();
+  // Prefer the literal OCR transcription from Pass 1 so Pass 2 can never
+  // invent or silently alter what was visibly written on the board.
+  const transcription = (ocrTranscription?.trim() || rawTranscription.trim());
 
   if (isMostlyUnclear(transcription)) {
     return fallbackNotSure(
       "Handwriting was empty or mostly unclear; please inspect the working directly.",
-      transcription
+      isBlankTranscription(transcription) ? "" : transcription
     );
   }
 
@@ -197,13 +219,16 @@ function parseAndValidateReview(rawContent: string): ReviewResult {
       ? "Could not confidently verify this working."
       : "");
 
-  const mistake_type = VALID_MISTAKE_TYPES.has(obj.mistake_type as MistakeType)
-    ? (obj.mistake_type as MistakeType)
-    : undefined;
+  const mistake_type =
+    verdict !== "not_sure" &&
+    VALID_MISTAKE_TYPES.has(obj.mistake_type as MistakeType)
+      ? (obj.mistake_type as MistakeType)
+      : undefined;
 
   const rawChapterGuess =
     typeof obj.chapter_guess === "string" ? obj.chapter_guess.trim() : "";
   const chapter_guess =
+    verdict !== "not_sure" &&
     rawChapterGuess.length > 0 &&
     !/^(none|null|n\/a|unknown|unclear|general|other)$/i.test(rawChapterGuess)
       ? rawChapterGuess
@@ -219,11 +244,7 @@ function parseAndValidateReview(rawContent: string): ReviewResult {
   };
 }
 
-/**
- * Single-call vision model request. Kept isolated so a second-pass check
- * (e.g. with ilmu-glm-5.3-flash) can be layered in later if needed.
- */
-async function callVisionModel(input: ReviewInput): Promise<string> {
+function getIlmuConfig(): { baseUrl: string; apiKey: string } {
   const baseUrl = process.env.ILMU_API_BASE_URL?.replace(/\/+$/, "");
   const apiKey = process.env.ILMU_API_KEY;
 
@@ -232,14 +253,11 @@ async function callVisionModel(input: ReviewInput): Promise<string> {
       "Missing ILMU_API_BASE_URL or ILMU_API_KEY environment variables."
     );
   }
+  return { baseUrl, apiKey };
+}
 
-  const dataUrl = toDataUrl(input.image, input.mimeType ?? "image/png");
-  const userText = [
-    `Subject: ${input.subject}`,
-    `Form: ${input.form}`,
-    `Chapter: ${input.chapter}`,
-    "Transcribe the student's handwritten working and check it. Return JSON only.",
-  ].join("\n");
+async function callIlmuChat(payload: Record<string, unknown>): Promise<string> {
+  const { baseUrl, apiKey } = getIlmuConfig();
 
   const response = await fetch(`${baseUrl}/chat/completions`, {
     method: "POST",
@@ -247,20 +265,7 @@ async function callVisionModel(input: ReviewInput): Promise<string> {
       "Content-Type": "application/json",
       Authorization: `Bearer ${apiKey}`,
     },
-    body: JSON.stringify({
-      model: "ilmu-vision-v1.3",
-      messages: [
-        { role: "system", content: buildSystemPrompt(input.subject) },
-        {
-          role: "user",
-          content: [
-            { type: "text", text: userText },
-            { type: "image_url", image_url: { url: dataUrl } },
-          ],
-        },
-      ],
-      max_tokens: 500,
-    }),
+    body: JSON.stringify(payload),
   });
 
   const rawText = await response.text();
@@ -279,7 +284,65 @@ async function callVisionModel(input: ReviewInput): Promise<string> {
 }
 
 /**
- * Review a cropped student working image in a single ilmu-vision-v1.3 call.
+ * Pass 1: Pure literal OCR with ilmu-vision-v1.3 (temperature 0, NO subject or
+ * chapter priming) so the vision model cannot hallucinate textbook equations
+ * from the room's topic when the selection is blank, scribbles, or off-topic.
+ */
+async function transcribeImage(input: ReviewInput): Promise<string> {
+  const dataUrl = toDataUrl(input.image, input.mimeType ?? "image/png");
+  const raw = await callIlmuChat({
+    model: "ilmu-vision-v1.3",
+    temperature: 0,
+    max_tokens: 300,
+    messages: [
+      { role: "system", content: OCR_SYSTEM_PROMPT },
+      {
+        role: "user",
+        content: [
+          {
+            type: "text",
+            text: "Transcribe literally what is written in this image.",
+          },
+          { type: "image_url", image_url: { url: dataUrl } },
+        ],
+      },
+    ],
+  });
+  return stripCodeFences(raw).trim();
+}
+
+/**
+ * Pass 2: Subject-aware verification with ilmu-glm-5.3-flash on the literal
+ * OCR transcription.
+ */
+async function checkTranscription(
+  transcription: string,
+  input: ReviewInput
+): Promise<string> {
+  const userText = [
+    `Subject: ${input.subject}`,
+    `Form: ${input.form}`,
+    `Chapter: ${input.chapter}`,
+    "Literal transcription from the board:",
+    transcription,
+    "Check the working above. Return JSON only.",
+  ].join("\n");
+
+  return callIlmuChat({
+    model: "ilmu-glm-5.3-flash",
+    temperature: 0,
+    max_tokens: 600,
+    messages: [
+      { role: "system", content: buildCheckerSystemPrompt(input.subject) },
+      { role: "user", content: userText },
+    ],
+  });
+}
+
+/**
+ * Review a cropped student working image using a 2-pass pipeline:
+ * 1. Unprimed literal OCR via ilmu-vision-v1.3
+ * 2. SPM working verification via ilmu-glm-5.3-flash
  */
 export async function reviewHandwriting(
   input: ReviewInput
@@ -306,12 +369,25 @@ export async function reviewHandwriting(
   }
 
   try {
-    const rawContent = await callVisionModel(input);
+    const ocrTranscription = await transcribeImage(input);
+
+    if (isMostlyUnclear(ocrTranscription)) {
+      const elapsedMs = Math.round(performance.now() - start);
+      console.info(
+        `[lib/ai] reviewHandwriting (ilmu-vision-v1.3 OCR-only, unclear/blank) completed in ${elapsedMs} ms`
+      );
+      return fallbackNotSure(
+        "Handwriting was empty or mostly unclear; please inspect the working directly.",
+        isBlankTranscription(ocrTranscription) ? "" : ocrTranscription
+      );
+    }
+
+    const rawCheck = await checkTranscription(ocrTranscription, input);
     const elapsedMs = Math.round(performance.now() - start);
     console.info(
-      `[lib/ai] reviewHandwriting (ilmu-vision-v1.3) completed in ${elapsedMs} ms`
+      `[lib/ai] reviewHandwriting (ilmu-vision-v1.3 + ilmu-glm-5.3-flash) completed in ${elapsedMs} ms`
     );
-    return parseAndValidateReview(rawContent);
+    return parseAndValidateReview(rawCheck, ocrTranscription);
   } catch (err) {
     const elapsedMs = Math.round(performance.now() - start);
     console.error(

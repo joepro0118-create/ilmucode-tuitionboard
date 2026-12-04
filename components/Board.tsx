@@ -244,6 +244,23 @@ function cropSelectionToDataUrl(
 ): string | null {
   if (rect.w < 1 || rect.h < 1) return null;
 
+  const cropBounds: Bounds = {
+    minX: rect.x,
+    minY: rect.y,
+    maxX: rect.x + rect.w,
+    maxY: rect.y + rect.h,
+  };
+  let hasVisibleInk = false;
+  for (const s of strokes) {
+    if (s.tool === "eraser") continue;
+    const b = getStrokeBounds(s);
+    if (b && boundsIntersect(b, cropBounds)) {
+      hasVisibleInk = true;
+      break;
+    }
+  }
+  if (!hasVisibleInk) return null;
+
   const maxSide = Math.max(rect.w, rect.h);
   const scale = Math.min(2, CROP_MAX_SIDE / maxSide);
   const outW = Math.max(1, Math.min(CROP_MAX_SIDE, Math.round(rect.w * scale)));
@@ -263,12 +280,6 @@ function cropSelectionToDataUrl(
   const sy = outH / rect.h;
   ctx.setTransform(sx, 0, 0, sy, -rect.x * sx, -rect.y * sy);
 
-  const cropBounds: Bounds = {
-    minX: rect.x,
-    minY: rect.y,
-    maxX: rect.x + rect.w,
-    maxY: rect.y + rect.h,
-  };
   for (const s of strokes) {
     const b = getStrokeBounds(s);
     if (b && boundsIntersect(b, cropBounds)) {
