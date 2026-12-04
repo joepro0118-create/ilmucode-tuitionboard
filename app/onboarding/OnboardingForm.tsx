@@ -3,6 +3,7 @@
 import { useEffect, useState } from "react";
 import { useRouter, useSearchParams } from "next/navigation";
 import { createClient } from "@/lib/supabase/client";
+import { BrandMark } from "@/components/AppHeader";
 
 export default function OnboardingForm() {
   const router = useRouter();
@@ -70,47 +71,103 @@ export default function OnboardingForm() {
   }
 
   if (loading) {
-    return <main className="p-4">Loading...</main>;
+    return (
+      <main className="flex min-h-screen items-center justify-center bg-[#FBF6EF] p-4 text-sm font-medium text-[#7A6A5E]">
+        Loading...
+      </main>
+    );
   }
 
   return (
-    <main className="mx-auto flex min-h-screen w-full max-w-sm flex-col justify-center p-4">
-      <h1 className="mb-4 text-xl font-bold">Welcome! Set up your profile</h1>
-      <form onSubmit={handleSubmit} className="flex flex-col gap-3">
-        <input
-          type="text"
-          placeholder="Your name"
-          value={name}
-          onChange={(e) => setName(e.target.value)}
-          required
-          className="border p-2"
-        />
-        <p className="text-sm text-gray-500">Email: {email}</p>
-        <div className="flex gap-2">
+    <main className="flex min-h-screen items-center justify-center bg-[#FBF6EF] px-5 py-10 text-[#3A2F2A]">
+      <div className="card w-full max-w-[480px] p-7 sm:p-8">
+        <BrandMark />
+
+        <h1 className="mt-6 text-2xl font-extrabold tracking-tight text-[#3A2F2A]">
+          Welcome! Set up your profile
+        </h1>
+        <p className="mt-1.5 text-sm text-[#7A6A5E]">
+          It takes one minute. We only keep your name and email.
+        </p>
+
+        <form onSubmit={handleSubmit} className="mt-6 flex flex-col gap-4">
+          <div className="flex flex-col gap-1.5">
+            <label
+              htmlFor="onboarding-name"
+              className="text-xs font-bold text-[#3A2F2A]"
+            >
+              Your name
+            </label>
+            <input
+              id="onboarding-name"
+              type="text"
+              placeholder="Your name"
+              value={name}
+              onChange={(e) => setName(e.target.value)}
+              required
+              className="input"
+            />
+            <p className="mt-0.5 text-xs font-medium text-[#7A6A5E]">
+              Signed in as {email}
+            </p>
+          </div>
+
+          <div className="flex flex-col gap-2">
+            <span className="text-xs font-bold text-[#3A2F2A]">I am a…</span>
+            <div className="grid grid-cols-1 gap-3 sm:grid-cols-2">
+              <button
+                type="button"
+                aria-pressed={role === "tutor"}
+                onClick={() => setRole("tutor")}
+                className={`flex cursor-pointer flex-col items-start rounded-2xl p-4 text-left transition-all ${
+                  role === "tutor"
+                    ? "border-2 border-[#B5532F] bg-[#FBEBE2]"
+                    : "border border-[#EADFD3] bg-[#FFFDF9] hover:border-[#D7C5B3]"
+                }`}
+              >
+                <span className="text-sm font-extrabold text-[#3A2F2A]">
+                  Tutor
+                </span>
+                <span className="mt-1 text-xs leading-relaxed text-[#7A6A5E]">
+                  I teach and run the rooms.
+                </span>
+              </button>
+
+              <button
+                type="button"
+                aria-pressed={role === "student"}
+                onClick={() => setRole("student")}
+                className={`flex cursor-pointer flex-col items-start rounded-2xl p-4 text-left transition-all ${
+                  role === "student"
+                    ? "border-2 border-[#B5532F] bg-[#FBEBE2]"
+                    : "border border-[#EADFD3] bg-[#FFFDF9] hover:border-[#D7C5B3]"
+                }`}
+              >
+                <span className="text-sm font-extrabold text-[#3A2F2A]">
+                  Student
+                </span>
+                <span className="mt-1 text-xs leading-relaxed text-[#7A6A5E]">
+                  I join rooms and revise in my Vault.
+                </span>
+              </button>
+            </div>
+          </div>
+
+          {error && (
+            <p className="rounded-xl border border-[#E08A7A] bg-[#FDECE8] px-3 py-2 text-xs font-medium text-[#A63320]">
+              {error}
+            </p>
+          )}
+
           <button
-            type="button"
-            onClick={() => setRole("tutor")}
-            className={`flex-1 border p-2 ${
-              role === "tutor" ? "bg-black text-white" : ""
-            }`}
+            type="submit"
+            disabled={loading}
+            className="btn btn-primary mt-1 w-full py-2.5"
           >
-            I&apos;m a tutor
+            {loading ? "Saving..." : "Continue"}
           </button>
-          <button
-            type="button"
-            onClick={() => setRole("student")}
-            className={`flex-1 border p-2 ${
-              role === "student" ? "bg-black text-white" : ""
-            }`}
-          >
-            I&apos;m a student
-          </button>
-        </div>
-        <button type="submit" disabled={loading} className="border bg-black p-2 text-white">
-          {loading ? "Saving..." : "Continue"}
-        </button>
-      </form>
-      {error && <p className="mt-3 text-sm text-red-600">{error}</p>}
+        </form>
+      </div>
     </main>
   );
 }

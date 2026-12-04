@@ -5,9 +5,11 @@ import { useState } from "react";
 export default function CopyLinkButton({
   roomId,
   variant = "default",
+  label = "Copy room link",
 }: {
   roomId: string;
   variant?: "default" | "floating";
+  label?: string;
 }) {
   const [copied, setCopied] = useState(false);
 
@@ -29,9 +31,9 @@ export default function CopyLinkButton({
       <button
         type="button"
         onClick={handleCopy}
-        className="rounded-xl border border-[#EADFD3] bg-[#FFFDF9] px-3 py-1.5 text-xs font-semibold text-[#2D241E] transition-colors hover:bg-[#F7EFE6]"
+        className="btn btn-secondary px-3.5 py-2 text-xs"
       >
-        {copied ? "Copied!" : "Copy room link"}
+        {copied ? "Copied!" : label}
       </button>
     );
   }
@@ -39,7 +41,7 @@ export default function CopyLinkButton({
   return (
     <div className="mb-4 flex items-center gap-2">
       <button type="button" onClick={handleCopy} className="border bg-black p-2 text-white">
-        Copy room link
+        {label}
       </button>
       {copied && <span className="text-sm">Copied!</span>}
     </div>

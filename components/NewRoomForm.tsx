@@ -75,13 +75,13 @@ export default function NewRoomForm() {
   }
 
   return (
-    <form onSubmit={handleSubmit} className="flex flex-col gap-2">
-      <label className="flex flex-col gap-1">
-        Subject
+    <form onSubmit={handleSubmit} className="flex flex-col gap-4">
+      <label className="flex flex-col gap-1.5">
+        <span className="text-xs font-bold text-[#3A2F2A]">Subject</span>
         <select
           value={subject}
           onChange={(e) => handleSubjectChange(e.target.value)}
-          className="border p-2"
+          className="input"
         >
           {SUBJECTS.map((s) => (
             <option key={s} value={s}>
@@ -90,12 +90,12 @@ export default function NewRoomForm() {
           ))}
         </select>
       </label>
-      <label className="flex flex-col gap-1">
-        Form
+      <label className="flex flex-col gap-1.5">
+        <span className="text-xs font-bold text-[#3A2F2A]">Form</span>
         <select
           value={form}
           onChange={(e) => handleFormChange(Number(e.target.value))}
-          className="border p-2"
+          className="input"
         >
           {FORMS.map((f) => (
             <option key={f} value={f}>
@@ -104,12 +104,12 @@ export default function NewRoomForm() {
           ))}
         </select>
       </label>
-      <label className="flex flex-col gap-1">
-        Chapter
+      <label className="flex flex-col gap-1.5">
+        <span className="text-xs font-bold text-[#3A2F2A]">Chapter</span>
         <select
           value={chapter}
           onChange={(e) => setChapter(e.target.value)}
-          className="border p-2"
+          className="input"
         >
           <option value="">Select a chapter</option>
           {chapters.map((c) => (
@@ -119,8 +119,16 @@ export default function NewRoomForm() {
           ))}
         </select>
       </label>
-      {error && <p className="text-red-600">{error}</p>}
-      <button type="submit" disabled={submitting} className="border bg-black p-2 text-white">
+      {error && (
+        <p className="rounded-xl border border-[#E08A7A] bg-[#FDECE8] px-3 py-2 text-xs font-medium text-[#A63320]">
+          {error}
+        </p>
+      )}
+      <button
+        type="submit"
+        disabled={submitting}
+        className="btn btn-primary mt-1 w-full py-2.5"
+      >
         {submitting ? "Creating..." : "New room"}
       </button>
     </form>
