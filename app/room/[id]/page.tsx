@@ -7,7 +7,7 @@ import RoomWorkspace from "@/components/RoomWorkspace";
 import { isBoardOp } from "@/lib/board-types";
 import type { BoardOp } from "@/lib/board-types";
 import { isSharedNote } from "@/lib/note-types";
-import type { SharedNote } from "@/lib/note-types";
+import type { RoomStudent, SharedNote } from "@/lib/note-types";
 
 export default async function RoomPage({
   params,
@@ -72,12 +72,21 @@ export default async function RoomPage({
   }
 
   let studentCount = 0;
+  let students: RoomStudent[] = [];
   if (isOwnerTutor) {
-    const { count } = await supabase
+    // Joined students (most recent first) with profile names for the
+    // Save-to-Vault selector. profiles(name) resolves via the
+    // profiles_select_room_tutor RLS policy.
+    const { data: memberRows } = await supabase
       .from("room_members")
-      .select("student_id", { count: "exact", head: true })
-      .eq("room_id", room.id);
-    studentCount = count ?? 0;
+      .select("student_id, joined_at, profiles(name)")
+      .eq("room_id", room.id)
+      .order("joined_at", { ascending: false });
+    students = (memberRows ?? []).map((row) => ({
+      studentId: row.student_id,
+      name: (row.profiles as { name?: string } | null)?.name ?? "Student",
+    }));
+    studentCount = students.length;
   }
 
   // Load the full board for late joiners / refreshes (replayed client-side
@@ -134,6 +143,10 @@ export default async function RoomPage({
         initialLocked={room.locked}
         initialOps={initialOps}
         initialSharedNotes={initialSharedNotes}
+        roomSubject={room.subject}
+        roomForm={room.form}
+        roomChapter={room.chapter}
+        initialStudents={students}
       />
     </main>
   );

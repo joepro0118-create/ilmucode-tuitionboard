@@ -10,7 +10,7 @@
 - [x] **Step 3 — Custom HTML Canvas & Live Sync** (`lib/board-types.ts` normalised coords + `applyOps`, `components/Board.tsx` pointer-events canvas, throttled Realtime Broadcast on `room:{id}`, `board_strokes` persistence with 1 retry, reload on reconnect/tab-visible, tutor lock + Review select tool)
 - [x] **Step 4 — Review Tool & AI Call (`lib/ai.ts` + `/api/review`)**
 - [x] **Step 5 — Private Note Box & Sharing** (`lib/note-types.ts` with `SharedNote`/`NoteItem` + `isSharedNote` guard, `components/NoteBox.tsx` draggable/resizable/minimisable floating note (tutor: transcription + mistake_type + Share/Dismiss/Save-to-Vault; student: shared subset only), board rings, `shared_notes` table + RLS in `supabase/schema.sql`, `shared_note`/`shared_note_delete` broadcasts on `room:{id}`, "Don't screen-share this tab" tutor banner, reload of shared notes on reconnect/tab-visible)
-- [ ] **Step 6 — Mistake Vault (`/vault`)**
+- [x] **Step 6 — Mistake Vault (`/vault`)** (`app/api/vault/route.ts` + `app/api/vault/[id]/route.ts` with tutor-only insert / student-own status update, private `vault-images` Storage bucket + RLS on `storage.objects` (upload only for room-tutor, read only via own `vault_cards`), `profiles_select_room_tutor` policy for student names in the Save-to-Vault selector, `NoteBox` inline Save-to-Vault bar (student selector, editable note, chapter dropdown + one-tap AI chapter_guess, double-save guard via `NoteItem.savedToVault`), `RoomWorkspace` POST /api/vault wiring + member reload on reconnect/open, `/vault` page with 1h signed URLs + `components/VaultClient.tsx` grouped subject → chapter with "Got it" / "Still unsure" optimistic toggle)
 
 ---
 

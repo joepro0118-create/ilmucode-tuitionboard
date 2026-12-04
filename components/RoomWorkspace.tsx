@@ -17,6 +17,7 @@ import type { BoardOp, NormalizedRect } from "@/lib/board-types";
 import { isSharedNote } from "@/lib/note-types";
 import type { NoteItem, SharedNote } from "@/lib/note-types";
 import { createClient } from "@/lib/supabase/client";
+import type { RoomStudent } from "@/lib/note-types";
 
 /** Default floating-note geometry (CSS px for w/h). */
 const NOTE_W = 280;
@@ -38,6 +39,10 @@ export default function RoomWorkspace({
   initialLocked,
   initialOps,
   initialSharedNotes,
+  roomSubject,
+  roomForm,
+  roomChapter,
+  initialStudents,
 }: {
   roomId: string;
   userId: string;
@@ -45,6 +50,10 @@ export default function RoomWorkspace({
   initialLocked: boolean;
   initialOps: BoardOp[];
   initialSharedNotes: SharedNote[];
+  roomSubject?: string;
+  roomForm?: number;
+  roomChapter?: string;
+  initialStudents?: RoomStudent[];
 }) {
   const supabase = useMemo(() => createClient(), []);
 
@@ -81,6 +90,18 @@ export default function RoomWorkspace({
     }))
   );
   const [sharingIds, setSharingIds] = useState<Set<string>>(new Set());
+
+  // ---- Tutor Save-to-Vault state (Step 6) ----
+  const [students, setStudents] = useState<RoomStudent[]>(
+    initialStudents ?? []
+  );
+  const [savingToVaultIds, setSavingToVaultIds] = useState<Set<string>>(
+    new Set()
+  );
+  const [vaultSaveError, setVaultSaveError] = useState<string | null>(null);
+  const [vaultErrorNoteId, setVaultErrorNoteId] = useState<string | null>(
+    null
+  );
 
   // ---- Student shared-note state ----
   const [sharedNotes, setSharedNotes] =
@@ -287,10 +308,99 @@ export default function RoomWorkspace({
     [roomId, supabase]
   );
 
-  const handleSaveToVault = useCallback((note: NoteItem) => {
-    setVaultNotice("Vault save coming in Step 6");
-    window.setTimeout(() => setVaultNotice(null), 4000);
-  }, []);
+  // ---------- Save to Vault (tutor only, Step 6) ----------
+
+  const reloadStudents = useCallback(async () => {
+    const { data: rows, error } = await supabase
+      .from("room_members")
+      .select("student_id, joined_at, profiles(name)")
+      .eq("room_id", roomId)
+      .order("joined_at", { ascending: false });
+    if (error) {
+      console.error("RoomWorkspace: failed to reload room_members", error);
+      return;
+    }
+    const loaded: RoomStudent[] = (rows ?? []).map((row) => ({
+      studentId: row.student_id,
+      name: (row.profiles as { name?: string } | null)?.name ?? "Student",
+    }));
+    setStudents(loaded);
+  }, [roomId, supabase]);
+
+  /** Called when the tutor opens the Save-to-Vault bar. Reloads members if
+   *  the list is empty so a student who joined after page load is found
+   *  without needing a refresh. */
+  const handleVaultOpen = useCallback(() => {
+    if (isTutor) {
+      void reloadStudents();
+    }
+  }, [isTutor, reloadStudents]);
+
+  const handleConfirmSaveToVault = useCallback(
+    async (
+      note: NoteItem,
+      payload: { studentId: string; chapter: string; noteText: string }
+    ): Promise<boolean> => {
+      if (!note.cropDataUrl) return false;
+      setSavingToVaultIds((prev) => new Set(prev).add(note.id));
+      setVaultSaveError(null);
+      setVaultErrorNoteId(null);
+      try {
+        const commaIndex = note.cropDataUrl.indexOf(",");
+        const imageBase64 =
+          commaIndex >= 0
+            ? note.cropDataUrl.slice(commaIndex + 1)
+            : note.cropDataUrl;
+        const res = await fetch("/api/vault", {
+          method: "POST",
+          headers: { "Content-Type": "application/json" },
+          body: JSON.stringify({
+            roomId,
+            studentId: payload.studentId,
+            imageBase64,
+            mimeType: "image/png",
+            note: payload.noteText,
+            chapter: payload.chapter,
+            mistake_type: note.result.mistake_type,
+          }),
+        });
+        if (!res.ok) {
+          let detail = `Request failed (${res.status})`;
+          try {
+            const body = await res.json();
+            if (body?.error) detail = body.error;
+          } catch {
+            // keep default detail
+          }
+          setVaultSaveError(detail);
+          setVaultErrorNoteId(note.id);
+          return false;
+        }
+        // 201: mark the note as saved to prevent double-saving.
+        setNotes((prev) =>
+          prev.map((n) =>
+            n.id === note.id ? { ...n, savedToVault: true } : n
+          )
+        );
+        setVaultNotice("Saved to student's Mistake Vault");
+        window.setTimeout(() => setVaultNotice(null), 4000);
+        return true;
+      } catch {
+        setVaultSaveError(
+          "Couldn't save to the Vault. Please check your connection and try again."
+        );
+        setVaultErrorNoteId(note.id);
+        return false;
+      } finally {
+        setSavingToVaultIds((prev) => {
+          const next = new Set(prev);
+          next.delete(note.id);
+          return next;
+        });
+      }
+    },
+    [roomId]
+  );
 
   const handleLocalNoteChange = useCallback(
     (id: string, patch: Partial<Pick<NoteItem, "x" | "y" | "w" | "h" | "minimized">>) => {
@@ -386,7 +496,8 @@ export default function RoomWorkspace({
 
   const handleChannelReconnect = useCallback(() => {
     void reloadSharedNotes();
-  }, [reloadSharedNotes]);
+    if (isTutor) void reloadStudents();
+  }, [reloadSharedNotes, reloadStudents, isTutor]);
 
   // ---------- render ----------
 
@@ -434,6 +545,11 @@ export default function RoomWorkspace({
       {vaultNotice && (
         <p className="mb-2 border border-gray-400 bg-gray-50 px-2 py-1 text-xs text-gray-700">
           {vaultNotice}
+        </p>
+      )}
+      {vaultSaveError && (
+        <p className="mb-2 border border-red-500 bg-red-50 px-2 py-1 text-sm text-red-700">
+          {vaultSaveError}
         </p>
       )}
 
@@ -499,10 +615,19 @@ export default function RoomWorkspace({
             sharing={sharingIds.has(item.id)}
             onDismiss={handleDismiss}
             onShare={handleShare}
-            onSaveToVault={handleSaveToVault}
+            onSaveToVault={handleVaultOpen}
             onLocalChange={
               isTutor ? handleLocalNoteChange : handleStudentUiChange
             }
+            roomSubject={isTutor ? roomSubject : undefined}
+            roomForm={isTutor ? roomForm : undefined}
+            roomChapter={isTutor ? roomChapter : undefined}
+            students={isTutor ? students : undefined}
+            savingToVault={savingToVaultIds.has(item.id)}
+            saveToVaultError={
+              isTutor && vaultErrorNoteId === item.id ? vaultSaveError : null
+            }
+            onConfirmSaveToVault={isTutor ? handleConfirmSaveToVault : undefined}
           />
         ))}
       </Board>

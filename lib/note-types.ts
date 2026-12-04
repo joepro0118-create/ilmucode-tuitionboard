@@ -41,6 +41,14 @@ export interface NoteItem {
   h: number;
   minimized: boolean;
   shared: boolean;
+  /** Tutor-only: this note's crop + note were already saved to the Vault. */
+  savedToVault?: boolean;
+}
+
+/** Joined student shown in the tutor's Save-to-Vault student selector. */
+export interface RoomStudent {
+  studentId: string;
+  name: string;
 }
 
 const VALID_SHARED_VERDICTS = new Set<ReviewVerdict>([

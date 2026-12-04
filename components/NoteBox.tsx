@@ -9,9 +9,10 @@
 // All pointer events stopPropagation() so dragging/ clicking a note never
 // draws on the canvas underneath.
 
-import { useRef, useState } from "react";
+import { useEffect, useRef, useState } from "react";
 import type { ReviewVerdict } from "@/lib/ai"; // type-only (server module)
-import type { NoteItem } from "@/lib/note-types";
+import { getChapters } from "@/lib/chapters";
+import type { NoteItem, RoomStudent } from "@/lib/note-types";
 
 const MIN_W = 200;
 const MAX_W = 480;
@@ -59,7 +60,19 @@ export interface NoteBoxProps {
   onDismiss: (note: NoteItem) => void;
   onShare: (note: NoteItem) => void;
   onSaveToVault?: (note: NoteItem) => void;
-  onLocalChange: (id: string, patch: Partial<Pick<NoteItem, "x" | "y" | "w" | "h" | "minimized">>) => void;
+  onLocalChange: (id: string, patch: Partial<Pick<NoteItem, "x" | "y" | "w" | "h" | "minimized" | "savedToVault">>) => void;
+  // ---- Tutor Save-to-Vault props (Step 6) ----
+  roomSubject?: string;
+  roomForm?: number;
+  roomChapter?: string;
+  /** Joined students, most recent first. */
+  students?: RoomStudent[];
+  savingToVault?: boolean;
+  saveToVaultError?: string | null;
+  onConfirmSaveToVault?: (
+    note: NoteItem,
+    payload: { studentId: string; chapter: string; noteText: string }
+  ) => Promise<boolean>;
 }
 
 export default function NoteBox({
@@ -71,6 +84,13 @@ export default function NoteBox({
   onShare,
   onSaveToVault,
   onLocalChange,
+  roomSubject,
+  roomForm,
+  roomChapter,
+  students = [],
+  savingToVault = false,
+  saveToVaultError = null,
+  onConfirmSaveToVault,
 }: NoteBoxProps) {
   const titleBarRef = useRef<HTMLDivElement | null>(null);
   const dragRef = useRef<{
@@ -89,6 +109,56 @@ export default function NoteBox({
   } | null>(null);
 
   const [dragging, setDragging] = useState(false);
+
+  // ---- Save-to-Vault inline bar state (tutor only) ----
+  const [vaultOpen, setVaultOpen] = useState(false);
+  const [vaultStudentId, setVaultStudentId] = useState("");
+  const [vaultChapter, setVaultChapter] = useState("");
+  const [vaultNoteText, setVaultNoteText] = useState("");
+
+  const canSaveToVault = Boolean(
+    onConfirmSaveToVault && note.cropDataUrl && !note.savedToVault
+  );
+
+  // Chapter options for the dropdown: lib/chapters.ts order, plus the room
+  // chapter / AI chapter_guess if not in the list.
+  const chapterOptions: string[] = (() => {
+    const base = roomSubject
+      ? [...getChapters(roomSubject, roomForm ?? 4)]
+      : [];
+    for (const extra of [roomChapter, note.result.chapter_guess]) {
+      if (extra && !base.includes(extra)) base.push(extra);
+    }
+    return base;
+  })();
+
+  // Open the bar: prefill note text + defaults (re-run whenever the tutor
+  // re-opens it so edits don't persist across open/close cycles).
+  useEffect(() => {
+    if (!vaultOpen) return;
+    setVaultStudentId(students[0]?.studentId ?? "");
+    setVaultChapter(roomChapter ?? chapterOptions[0] ?? "");
+    setVaultNoteText(`${note.result.title}\n${note.result.explanation}`);
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, [vaultOpen]);
+
+  // If the member list was empty when the bar opened (and a reload was
+  // triggered), default the selector once students arrive.
+  useEffect(() => {
+    if (vaultOpen && vaultStudentId === "" && students.length > 0) {
+      setVaultStudentId(students[0].studentId);
+    }
+  }, [vaultOpen, vaultStudentId, students]);
+
+  async function handleVaultSave() {
+    if (!onConfirmSaveToVault || savingToVault) return;
+    const ok = await onConfirmSaveToVault(note, {
+      studentId: vaultStudentId,
+      chapter: vaultChapter,
+      noteText: vaultNoteText,
+    });
+    if (ok) setVaultOpen(false);
+  }
 
   function stop(e: React.SyntheticEvent) {
     e.stopPropagation();
@@ -183,7 +253,7 @@ export default function NoteBox({
         left: `${Math.min(0.9, Math.max(0, note.x)) * 100}%`,
         top: `${Math.min(0.9, Math.max(0, note.y)) * 100}%`,
         width: minimized ? "auto" : note.w,
-        height: minimized ? "auto" : note.h,
+        height: minimized ? "auto" : vaultOpen ? Math.max(note.h, 360) : note.h,
       }}
       onPointerDown={stop}
       onPointerMove={stop}
@@ -308,16 +378,140 @@ export default function NoteBox({
           </button>
           <button
             type="button"
-            className="border border-gray-400 bg-white px-2 py-0.5 text-xs text-gray-700"
+            disabled={
+              note.savedToVault ||
+              !note.cropDataUrl ||
+              !onConfirmSaveToVault ||
+              vaultOpen
+            }
+            title={
+              !note.cropDataUrl
+                ? "Only available for newly reviewed steps"
+                : undefined
+            }
+            className="border border-gray-400 bg-white px-2 py-0.5 text-xs text-gray-700 disabled:cursor-default disabled:border-gray-300 disabled:bg-gray-100 disabled:text-gray-500"
             onPointerDown={stop}
             onPointerUp={stop}
             onClick={(e) => {
               stop(e);
-              onSaveToVault?.(note);
+              if (canSaveToVault && !vaultOpen) {
+                onSaveToVault?.(note);
+                setVaultOpen(true);
+              }
             }}
           >
-            Save to Vault
+            {note.savedToVault
+              ? "Saved to Vault"
+              : vaultOpen
+                ? "Saving..."
+                : "Save to Vault"}
           </button>
+        </div>
+      )}
+
+      {/* Inline Save-to-Vault bar (tutor only). Renders above the tutor
+          actions row and scrolls with the note body so all fields stay
+          reachable on small screens. */}
+      {!minimized && isTutor && vaultOpen && (
+        <div className="flex max-h-[60%] shrink-0 flex-col gap-1.5 overflow-y-auto border-t border-gray-300 bg-gray-50 px-2 py-1.5 text-xs">
+          {/* Student selector */}
+          {students.length === 0 ? (
+            <p className="text-gray-600">
+              No student has joined this room yet.
+            </p>
+          ) : students.length === 1 ? (
+            <p className="text-gray-600">
+              Saving for: <span className="font-semibold">{students[0].name}</span>
+            </p>
+          ) : (
+            <label className="flex items-center gap-1">
+              <span className="shrink-0 text-gray-600">Saving for:</span>
+              <select
+                className="min-w-0 flex-1 border border-gray-400 bg-white px-1 py-0.5"
+                value={vaultStudentId}
+                onChange={(e) => setVaultStudentId(e.target.value)}
+              >
+                {students.map((s) => (
+                  <option key={s.studentId} value={s.studentId}>
+                    {s.name}
+                  </option>
+                ))}
+              </select>
+            </label>
+          )}
+
+          {/* Editable note (pre-filled with title + explanation) */}
+          <label className="flex flex-col gap-0.5">
+            <span className="text-gray-600">Note (editable):</span>
+            <textarea
+              className="min-h-16 w-full resize-y border border-gray-400 bg-white px-1 py-0.5"
+              value={vaultNoteText}
+              onChange={(e) => setVaultNoteText(e.target.value)}
+            />
+          </label>
+
+          {/* Chapter selector */}
+          <label className="flex items-center gap-1">
+            <span className="shrink-0 text-gray-600">Chapter:</span>
+            <select
+              className="min-w-0 flex-1 border border-gray-400 bg-white px-1 py-0.5"
+              value={vaultChapter}
+              onChange={(e) => setVaultChapter(e.target.value)}
+            >
+              {chapterOptions.map((c) => (
+                <option key={c} value={c}>
+                  {c}
+                </option>
+              ))}
+            </select>
+          </label>
+          {note.result.chapter_guess &&
+            note.result.chapter_guess !== vaultChapter && (
+              <button
+                type="button"
+                className="w-fit border border-blue-600 bg-white px-1.5 py-0.5 text-blue-700"
+                onClick={() => setVaultChapter(note.result.chapter_guess!)}
+                onPointerDown={stop}
+                onPointerUp={stop}
+              >
+                Use AI guess: {note.result.chapter_guess}
+              </button>
+            )}
+
+          {saveToVaultError && (
+            <p className="border border-red-500 bg-red-50 px-1.5 py-0.5 text-red-700">
+              {saveToVaultError}
+            </p>
+          )}
+
+          <div className="flex gap-1.5">
+            <button
+              type="button"
+              disabled={students.length === 0 || !vaultStudentId || savingToVault}
+              className="border border-blue-600 bg-blue-600 px-2 py-0.5 text-white disabled:cursor-default disabled:border-gray-300 disabled:bg-gray-100 disabled:text-gray-500"
+              onPointerDown={stop}
+              onPointerUp={stop}
+              onClick={(e) => {
+                stop(e);
+                void handleVaultSave();
+              }}
+            >
+              {savingToVault ? "Saving..." : "Save"}
+            </button>
+            <button
+              type="button"
+              disabled={savingToVault}
+              className="border border-gray-400 bg-white px-2 py-0.5 text-gray-700 disabled:opacity-50"
+              onPointerDown={stop}
+              onPointerUp={stop}
+              onClick={(e) => {
+                stop(e);
+                setVaultOpen(false);
+              }}
+            >
+              Cancel
+            </button>
+          </div>
         </div>
       )}
 

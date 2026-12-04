@@ -189,3 +189,44 @@ create policy "shared_notes_select_tutor_or_member" on shared_notes
       where rm.room_id = shared_notes.room_id and rm.student_id = auth.uid()
     )
   );
+
+-- ============ Step 6: Mistake Vault ============
+
+-- Tutors can read the name of students who joined their rooms (Save to Vault
+-- student selector). Without this the profile join on room_members returns
+-- null names for the tutor.
+create policy "profiles_select_room_tutor" on profiles
+  for select to authenticated using (
+    exists (
+      select 1 from room_members rm
+      join rooms r on r.id = rm.room_id
+      where rm.student_id = profiles.id and r.tutor_id = auth.uid()
+    )
+  );
+
+-- Private Storage bucket for vault card images (never public).
+insert into storage.buckets (id, name, public)
+values ('vault-images', 'vault-images', false)
+on conflict (id) do nothing;
+
+-- Tutors can upload card images into vault-images/{roomId}/{cardId}.png.
+-- The first folder path segment MUST be a room they own.
+create policy "vault_images_insert_room_tutor" on storage.objects
+  for insert to authenticated with check (
+    bucket_id = 'vault-images'
+    and exists (
+      select 1 from rooms r
+      where r.id::text = (storage.foldername(name))[1]
+        and r.tutor_id = auth.uid()
+    )
+  );
+
+-- Students can read ONLY images referenced by their own vault cards.
+create policy "vault_images_select_own_student" on storage.objects
+  for select to authenticated using (
+    bucket_id = 'vault-images'
+    and exists (
+      select 1 from vault_cards vc
+      where vc.image_url = name and vc.student_id = auth.uid()
+    )
+  );
