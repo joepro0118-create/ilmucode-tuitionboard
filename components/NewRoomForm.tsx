@@ -9,15 +9,39 @@ export default function NewRoomForm() {
   const router = useRouter();
   const [subject, setSubject] = useState<string>(SUBJECTS[0]);
   const [form, setForm] = useState<number>(FORMS[0]);
-  const [chapter, setChapter] = useState<string>("");
+  const [chapter, setChapter] = useState<string>(
+    () => getChapters(SUBJECTS[0], FORMS[0])[0] ?? ""
+  );
   const [error, setError] = useState<string | null>(null);
   const [submitting, setSubmitting] = useState(false);
 
   const chapters = useMemo(() => getChapters(subject, form), [subject, form]);
 
+  /**
+   * Keep the selected chapter valid for the new subject/form: keep it when the
+   * chapter still exists in the new list, otherwise reset to the first chapter.
+   */
+  function revalidateChapter(
+    nextSubject: string,
+    nextForm: number,
+    currentChapter: string
+  ) {
+    const nextChapters = getChapters(nextSubject, nextForm);
+    setChapter(
+      nextChapters.includes(currentChapter)
+        ? currentChapter
+        : (nextChapters[0] ?? "")
+    );
+  }
+
+  function handleSubjectChange(value: string) {
+    setSubject(value);
+    revalidateChapter(value, form, chapter);
+  }
+
   function handleFormChange(value: number) {
     setForm(value);
-    setChapter(""); // chapter list changes with the form
+    revalidateChapter(subject, value, chapter);
   }
 
   async function handleSubmit(e: React.FormEvent) {
@@ -56,7 +80,7 @@ export default function NewRoomForm() {
         Subject
         <select
           value={subject}
-          onChange={(e) => setSubject(e.target.value)}
+          onChange={(e) => handleSubjectChange(e.target.value)}
           className="border p-2"
         >
           {SUBJECTS.map((s) => (
