@@ -3,6 +3,9 @@ import { notFound, redirect } from "next/navigation";
 import { createClient } from "@/lib/supabase/server";
 import LogoutButton from "@/components/LogoutButton";
 import CopyLinkButton from "@/components/CopyLinkButton";
+import Board from "@/components/Board";
+import { isBoardOp } from "@/lib/board-types";
+import type { BoardOp } from "@/lib/board-types";
 
 export default async function RoomPage({
   params,
@@ -75,6 +78,17 @@ export default async function RoomPage({
     studentCount = count ?? 0;
   }
 
+  // Load the full board for late joiners / refreshes (replayed client-side
+  // via applyOps). Validate each row's data safely.
+  const { data: strokeRows } = await supabase
+    .from("board_strokes")
+    .select("data")
+    .eq("room_id", room.id)
+    .order("created_at", { ascending: true });
+  const initialOps: BoardOp[] = (strokeRows ?? [])
+    .map((row) => (row.data ?? null) as unknown)
+    .filter(isBoardOp);
+
   return (
     <main className="p-4">
       <div className="mb-2 flex items-center justify-between gap-2 text-sm">
@@ -99,10 +113,13 @@ export default async function RoomPage({
 
       {isOwnerTutor && <CopyLinkButton roomId={room.id} />}
 
-      {/* Whiteboard (Step 3) will be mounted here. */}
-      <div className="flex h-64 items-center justify-center border">
-        Whiteboard placeholder
-      </div>
+      <Board
+        roomId={room.id}
+        userId={user.id}
+        isTutor={isOwnerTutor}
+        initialLocked={room.locked}
+        initialOps={initialOps}
+      />
     </main>
   );
 }
