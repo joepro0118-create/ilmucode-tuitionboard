@@ -4,6 +4,7 @@ import { useMemo, useState } from "react";
 import { useRouter } from "next/navigation";
 import { createClient } from "@/lib/supabase/client";
 import { SUBJECTS, FORMS, getChapters } from "@/lib/chapters";
+import SelectField from "@/components/SelectField";
 
 export default function NewRoomForm() {
   const router = useRouter();
@@ -76,49 +77,25 @@ export default function NewRoomForm() {
 
   return (
     <form onSubmit={handleSubmit} className="flex flex-col gap-4">
-      <label className="flex flex-col gap-1.5">
-        <span className="text-xs font-bold text-[#3A2F2A]">Subject</span>
-        <select
-          value={subject}
-          onChange={(e) => handleSubjectChange(e.target.value)}
-          className="input"
-        >
-          {SUBJECTS.map((s) => (
-            <option key={s} value={s}>
-              {s}
-            </option>
-          ))}
-        </select>
-      </label>
-      <label className="flex flex-col gap-1.5">
-        <span className="text-xs font-bold text-[#3A2F2A]">Form</span>
-        <select
-          value={form}
-          onChange={(e) => handleFormChange(Number(e.target.value))}
-          className="input"
-        >
-          {FORMS.map((f) => (
-            <option key={f} value={f}>
-              Form {f}
-            </option>
-          ))}
-        </select>
-      </label>
-      <label className="flex flex-col gap-1.5">
-        <span className="text-xs font-bold text-[#3A2F2A]">Chapter</span>
-        <select
-          value={chapter}
-          onChange={(e) => setChapter(e.target.value)}
-          className="input"
-        >
-          <option value="">Select a chapter</option>
-          {chapters.map((c) => (
-            <option key={c} value={c}>
-              {c}
-            </option>
-          ))}
-        </select>
-      </label>
+      <SelectField
+        label="Subject"
+        value={subject}
+        options={SUBJECTS.map((s) => ({ value: s, label: s }))}
+        onChange={handleSubjectChange}
+      />
+      <SelectField
+        label="Form"
+        value={String(form)}
+        options={FORMS.map((f) => ({ value: String(f), label: `Form ${f}` }))}
+        onChange={(v) => handleFormChange(Number(v))}
+      />
+      <SelectField
+        label="Chapter"
+        value={chapter}
+        placeholder="Select a chapter"
+        options={chapters.map((c) => ({ value: c, label: c }))}
+        onChange={setChapter}
+      />
       {error && (
         <p className="rounded-xl border border-[#E08A7A] bg-[#FDECE8] px-3 py-2 text-xs font-medium text-[#A63320]">
           {error}
