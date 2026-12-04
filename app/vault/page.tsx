@@ -68,15 +68,42 @@ export default async function VaultPage() {
   );
 
   return (
-    <main className="p-4">
-      <div className="mb-2 flex items-center justify-between gap-2 text-sm">
-        <span className="truncate">
-          {profile.name} ({profile.email})
-        </span>
-        <LogoutButton />
+    <main className="min-h-screen bg-[#FBF6EF] text-[#2D241E]">
+      <div className="mx-auto max-w-6xl px-6 py-6">
+        {/* Header bar */}
+        <header className="mb-8 flex items-center justify-between gap-4">
+          <div className="flex items-center gap-2.5">
+            <span className="flex h-8 w-8 items-center justify-center rounded-full bg-[#B5532F] text-sm font-extrabold text-white shadow-xs">
+              T
+            </span>
+            <span className="text-base font-extrabold tracking-tight text-[#2D241E]">
+              TuitionBoard
+            </span>
+          </div>
+
+          <div className="flex items-center gap-3 text-sm">
+            <span className="rounded-full bg-[#EFE7DD] px-2.5 py-0.5 text-xs font-bold text-[#6E5C4D]">
+              Student
+            </span>
+            <span className="max-w-[180px] truncate font-bold text-[#2D241E]">
+              {profile.name}
+            </span>
+            <LogoutButton className="rounded-xl px-2.5 py-1.5 text-xs font-bold text-[#5C4E43] transition-colors hover:bg-[#EFE7DD] hover:text-[#2D241E]" />
+          </div>
+        </header>
+
+        {/* Page title */}
+        <div className="mb-6">
+          <h1 className="text-3xl font-extrabold tracking-tight text-[#2D241E]">
+            Mistake Vault
+          </h1>
+          <p className="mt-1 text-sm font-medium text-[#7C6D60]">
+            Every step your tutor saved, organised by chapter, ready to revise.
+          </p>
+        </div>
+
+        <VaultClient initialCards={cards} />
       </div>
-      <h1 className="mb-4 text-xl font-bold">Mistake Vault</h1>
-      <VaultClient initialCards={cards} />
     </main>
   );
 }

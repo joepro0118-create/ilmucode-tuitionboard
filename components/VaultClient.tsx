@@ -1,8 +1,9 @@
 "use client";
 
-// Student's Mistake Vault (Step 6). Cards are grouped by subject -> chapter,
-// ordered per lib/chapters.ts. "Got it" / "Still unsure" toggles PATCH
-// /api/vault/[id] with optimistic updates (revert on failure).
+// Student's Mistake Vault (Step 6, restyled to match the warm cream/terracotta
+// design). Cards are grouped by subject -> chapter, ordered per lib/chapters.ts.
+// "Got it" / "Still unsure" toggles PATCH /api/vault/[id] with optimistic
+// updates (revert on failure).
 
 import { useState } from "react";
 import { CHAPTERS, FORMS, SUBJECTS } from "@/lib/chapters";
@@ -29,8 +30,22 @@ function chapterOrder(subject: string): string[] {
   return FORMS.flatMap((form) => subjectChapters[form as Form] ?? []);
 }
 
+/** Infer Form 4 or Form 5 for a chapter name from lib/chapters.ts. */
+function chapterForm(subject: string, chapter: string): number | null {
+  const subjectChapters = CHAPTERS[subject as Subject];
+  if (!subjectChapters) return null;
+  for (const form of FORMS) {
+    if ((subjectChapters[form as Form] ?? []).includes(chapter)) {
+      return form;
+    }
+  }
+  return null;
+}
+
 /** Group cards by subject -> chapter with the strict ordering rules. */
-function groupCards(cards: VaultCard[]): { subject: string; chapters: { chapter: string; cards: VaultCard[] }[] }[] {
+function groupCards(
+  cards: VaultCard[]
+): { subject: string; chapters: { chapter: string; cards: VaultCard[] }[] }[] {
   const bySubject = new Map<string, Map<string, VaultCard[]>>();
   for (const card of cards) {
     let chapters = bySubject.get(card.subject);
@@ -46,14 +61,17 @@ function groupCards(cards: VaultCard[]): { subject: string; chapters: { chapter:
     list.push(card);
   }
 
-  // Subject order: Biology, Chemistry, Physics, then any unexpected subject.
+  // Always include Biology, Chemistry, Physics tabs, plus any unexpected subject.
   const orderedSubjects = [
-    ...SUBJECTS.filter((s) => bySubject.has(s)).map((s) => s as string),
-    ...[...bySubject.keys()].filter((s) => !(SUBJECTS as readonly string[]).includes(s)),
+    ...SUBJECTS.map((s) => s as string),
+    ...[...bySubject.keys()].filter(
+      (s) => !(SUBJECTS as readonly string[]).includes(s)
+    ),
   ];
 
   return orderedSubjects.map((subject) => {
-    const chapters = bySubject.get(subject)!;
+    const chapters = bySubject.get(subject);
+    if (!chapters) return { subject, chapters: [] };
     const order = chapterOrder(subject);
     const known = order.filter((c) => chapters.has(c));
     const unknown = [...chapters.keys()].filter((c) => !order.includes(c));
@@ -78,10 +96,10 @@ const MISTAKE_TYPE_LABEL: Record<string, string> = {
 function formatDate(iso: string): string {
   const d = new Date(iso);
   if (Number.isNaN(d.getTime())) return iso;
-  return d.toLocaleDateString(undefined, {
-    year: "numeric",
-    month: "short",
+  return d.toLocaleDateString("en-GB", {
     day: "numeric",
+    month: "short",
+    year: "numeric",
   });
 }
 
@@ -91,14 +109,36 @@ export default function VaultClient({
   initialCards: VaultCard[];
 }) {
   const [cards, setCards] = useState<VaultCard[]>(initialCards);
-  const [openSubject, setOpenSubject] = useState<string | null>(null);
-  const [openChapter, setOpenChapter] = useState<string | null>(null);
+  const groups = groupCards(cards);
+
+  // Default to the first subject that has cards (or Chemistry if none yet).
+  const [selectedSubject, setSelectedSubject] = useState<string>(() => {
+    const withCards = groups.find((g) => g.chapters.length > 0);
+    return withCards?.subject ?? "Chemistry";
+  });
+  const [selectedChapterBySubject, setSelectedChapterBySubject] = useState<
+    Record<string, string>
+  >({});
   const [error, setError] = useState<string | null>(null);
   const [pendingIds, setPendingIds] = useState<Set<string>>(new Set());
 
-  const groups = groupCards(cards);
+  const activeGroup =
+    groups.find((g) => g.subject === selectedSubject) ?? groups[0];
+  const activeChapters = activeGroup?.chapters ?? [];
+  const selectedChapterName =
+    selectedChapterBySubject[activeGroup.subject] &&
+    activeChapters.some(
+      (c) => c.chapter === selectedChapterBySubject[activeGroup.subject]
+    )
+      ? selectedChapterBySubject[activeGroup.subject]
+      : activeChapters[0]?.chapter ?? null;
+  const activeChapterData =
+    activeChapters.find((c) => c.chapter === selectedChapterName) ?? null;
 
-  async function toggleStatus(card: VaultCard, status: "got_it" | "still_unsure") {
+  async function toggleStatus(
+    card: VaultCard,
+    status: "got_it" | "still_unsure"
+  ) {
     if (card.status === status || pendingIds.has(card.id)) return;
     setError(null);
     // Optimistic update.
@@ -130,7 +170,9 @@ export default function VaultClient({
       }
     } catch {
       setCards((prev) =>
-        prev.map((c) => (c.id === card.id ? { ...c, status: card.status } : c))
+        prev.map((c) =>
+          c.id === card.id ? { ...c, status: card.status } : c
+        )
       );
       setError("Could not update the card. Please try again.");
     } finally {
@@ -142,141 +184,187 @@ export default function VaultClient({
     }
   }
 
-  // ---------- Chapter cards view ----------
-  const openGroup = groups.find((g) => g.subject === openSubject);
-  const openChapterData = openGroup?.chapters.find(
-    (c) => c.chapter === openChapter
-  );
-
-  if (openGroup && openChapterData) {
-    return (
-      <div>
-        <button
-          type="button"
-          className="mb-3 border border-gray-400 bg-white px-2 py-1 text-sm"
-          onClick={() => {
-            setOpenChapter(null);
-            setOpenSubject(null);
-          }}
-        >
-          ← Back to chapters
-        </button>
-        <h2 className="mb-1 text-lg font-bold">
-          {openGroup.subject} · {openChapterData.chapter}
-        </h2>
-        <p className="mb-3 text-sm text-gray-600">
-          {openChapterData.cards.length} card
-          {openChapterData.cards.length === 1 ? "" : "s"}
-        </p>
-        {error && (
-          <p className="mb-3 border border-red-500 bg-red-50 px-2 py-1 text-sm text-red-700">
-            {error}
-          </p>
-        )}
-        <ul className="flex flex-col gap-3">
-          {openChapterData.cards.map((card) => (
-            <li
-              key={card.id}
-              className="border border-gray-300 bg-white p-2"
-            >
-              {card.signedImageUrl ? (
-                // eslint-disable-next-line @next/next/no-img-element
-                <img
-                  src={card.signedImageUrl}
-                  alt="Saved step"
-                  className="mb-2 max-h-64 w-auto max-w-full border border-gray-200"
-                />
-              ) : (
-                <p className="mb-2 border border-gray-200 bg-gray-50 px-2 py-4 text-center text-xs text-gray-500">
-                  Image unavailable (link expired — refresh the page).
-                </p>
-              )}
-              <p className="whitespace-pre-wrap text-sm">{card.note}</p>
-              <div className="mt-2 flex flex-wrap items-center gap-2 text-xs text-gray-600">
-                {card.mistake_type && (
-                  <span className="border border-gray-400 bg-gray-100 px-1.5 py-0.5">
-                    {MISTAKE_TYPE_LABEL[card.mistake_type] ?? card.mistake_type}
-                  </span>
-                )}
-                <span>{formatDate(card.created_at)}</span>
-              </div>
-              <div className="mt-2 flex gap-1.5">
-                <button
-                  type="button"
-                  disabled={card.status === "got_it" || pendingIds.has(card.id)}
-                  className={`border px-2 py-0.5 text-xs ${
-                    card.status === "got_it"
-                      ? "border-green-700 bg-green-600 text-white"
-                      : "border-green-700 bg-white text-green-700"
-                  } disabled:cursor-default`}
-                  onClick={() => void toggleStatus(card, "got_it")}
-                >
-                  {card.status === "got_it" ? "Got it ✓" : "Got it"}
-                </button>
-                <button
-                  type="button"
-                  disabled={card.status === "still_unsure" || pendingIds.has(card.id)}
-                  className={`border px-2 py-0.5 text-xs ${
-                    card.status === "still_unsure"
-                      ? "border-amber-600 bg-amber-500 text-white"
-                      : "border-amber-600 bg-white text-amber-700"
-                  } disabled:cursor-default`}
-                  onClick={() => void toggleStatus(card, "still_unsure")}
-                >
-                  {card.status === "still_unsure" ? "Still unsure ?" : "Still unsure"}
-                </button>
-              </div>
-            </li>
-          ))}
-        </ul>
-      </div>
-    );
-  }
-
-  // ---------- Subject -> chapter list ----------
-  if (cards.length === 0) {
-    return <p className="text-sm text-gray-600">No saved mistakes yet.</p>;
-  }
-
   return (
     <div>
+      {/* Subject pill tabs */}
+      <div className="mb-6 inline-flex items-center gap-1 rounded-full bg-[#EFE7DD]/85 p-1.5">
+        {groups.map((group) => {
+          const active = group.subject === activeGroup.subject;
+          return (
+            <button
+              key={group.subject}
+              type="button"
+              onClick={() => {
+                setSelectedSubject(group.subject);
+                setError(null);
+              }}
+              className={`rounded-full px-4 py-1.5 text-sm font-bold transition-all ${
+                active
+                  ? "bg-[#FFFDF9] text-[#2D241E] shadow-xs"
+                  : "text-[#6E5C4D] hover:text-[#2D241E]"
+              }`}
+            >
+              {group.subject}
+            </button>
+          );
+        })}
+      </div>
+
       {error && (
-        <p className="mb-3 border border-red-500 bg-red-50 px-2 py-1 text-sm text-red-700">
+        <div className="mb-5 rounded-xl border border-[#E08A7A] bg-[#FDECE8] px-4 py-2.5 text-sm font-medium text-[#A63320]">
           {error}
-        </p>
+        </div>
       )}
-      {groups.map((group) => (
-        <section key={group.subject} className="mb-4">
-          <h2 className="mb-1 text-lg font-bold">{group.subject}</h2>
-          <ul className="flex flex-col">
-            {group.chapters.map(({ chapter, cards: chapterCards }) => {
+
+      {activeChapters.length === 0 ? (
+        <div className="rounded-2xl border border-[#EADFD3] bg-[#FFFDF9] p-8 text-center shadow-[0_4px_20px_rgba(100,70,45,0.05)]">
+          <p className="text-base font-bold text-[#2D241E]">
+            No saved mistakes in {activeGroup.subject} yet
+          </p>
+          <p className="mt-1 text-sm text-[#7C6D60]">
+            When your tutor saves a step to your Mistake Vault, it will appear
+            here organised by chapter.
+          </p>
+        </div>
+      ) : (
+        <>
+          {/* Chapter selector cards */}
+          <div className="mb-8 grid grid-cols-1 gap-4 sm:grid-cols-2 lg:grid-cols-3">
+            {activeChapters.map(({ chapter, cards: chapterCards }) => {
+              const selected = chapter === activeChapterData?.chapter;
               const stillUnsure = chapterCards.filter(
                 (c) => c.status === "still_unsure"
               ).length;
+              const form = chapterForm(activeGroup.subject, chapter);
               return (
-                <li key={chapter}>
-                  <button
-                    type="button"
-                    className="flex w-full items-center justify-between border border-gray-300 bg-white px-2 py-2 text-left text-sm"
-                    onClick={() => {
-                      setOpenSubject(group.subject);
-                      setOpenChapter(chapter);
-                      setError(null);
-                    }}
+                <button
+                  key={chapter}
+                  type="button"
+                  onClick={() => {
+                    setSelectedChapterBySubject((prev) => ({
+                      ...prev,
+                      [activeGroup.subject]: chapter,
+                    }));
+                    setError(null);
+                  }}
+                  className={`flex flex-col items-start rounded-2xl bg-[#FFFDF9] p-5 text-left transition-all ${
+                    selected
+                      ? "border-2 border-[#B5532F] shadow-[0_6px_24px_rgba(181,83,47,0.10)]"
+                      : "border border-[#EADFD3] shadow-[0_4px_20px_rgba(100,70,45,0.05)] hover:border-[#D7C5B3]"
+                  }`}
+                >
+                  <span className="text-base font-extrabold text-[#2D241E]">
+                    {chapter}
+                  </span>
+                  <span className="mt-1 text-xs font-medium text-[#7C6D60]">
+                    {form ? `Form ${form} · ` : ""}
+                    {chapterCards.length} card
+                    {chapterCards.length === 1 ? "" : "s"}
+                  </span>
+                  <span
+                    className={`mt-3.5 inline-flex items-center rounded-full px-2.5 py-0.5 text-xs font-bold ${
+                      stillUnsure > 0
+                        ? "bg-[#EFE7DD] text-[#6E5C4D]"
+                        : "bg-[#E5F2E8] text-[#2F6842]"
+                    }`}
                   >
-                    <span>{chapter}</span>
-                    <span className="text-xs text-gray-600">
-                      {chapterCards.length} card
-                      {chapterCards.length === 1 ? "" : "s"}
-                      {stillUnsure > 0 && ` · ${stillUnsure} still unsure`}
-                    </span>
-                  </button>
-                </li>
+                    {stillUnsure > 0
+                      ? `${stillUnsure} still unsure`
+                      : "All got it"}
+                  </span>
+                </button>
               );
             })}
-          </ul>
-        </section>
-      ))}
+          </div>
+
+          {/* Active chapter mistake cards */}
+          {activeChapterData && (
+            <section>
+              <h2 className="mb-4 text-xl font-extrabold text-[#2D241E]">
+                {activeChapterData.chapter}
+              </h2>
+              <div className="grid grid-cols-1 gap-5 md:grid-cols-2">
+                {activeChapterData.cards.map((card) => {
+                  const isGotIt = card.status === "got_it";
+                  const isUnsure = card.status === "still_unsure";
+                  const isPending = pendingIds.has(card.id);
+                  return (
+                    <article
+                      key={card.id}
+                      className="flex flex-col rounded-2xl border border-[#EADFD3] bg-[#FFFDF9] p-5 shadow-[0_4px_20px_rgba(100,70,45,0.06)]"
+                    >
+                      {/* Handwriting crop */}
+                      <div className="mb-4 flex min-h-[140px] items-center justify-center overflow-hidden rounded-xl border border-[#EADFD3] bg-white p-3">
+                        {card.signedImageUrl ? (
+                          // eslint-disable-next-line @next/next/no-img-element
+                          <img
+                            src={card.signedImageUrl}
+                            alt="Saved step"
+                            className="max-h-48 w-auto max-w-full object-contain"
+                          />
+                        ) : (
+                          <p className="text-center text-xs text-[#8A7766]">
+                            Image unavailable (link expired — refresh the page).
+                          </p>
+                        )}
+                      </div>
+
+                      {/* Tutor note */}
+                      <p className="mb-4 flex-1 whitespace-pre-wrap text-sm leading-relaxed text-[#3D3129]">
+                        {card.note}
+                      </p>
+
+                      {/* Footer: mistake tag + date on left, Got it / Still unsure on right */}
+                      <div className="flex flex-wrap items-center justify-between gap-3 pt-1">
+                        <div className="flex flex-wrap items-center gap-2 text-xs">
+                          {card.mistake_type && (
+                            <span className="rounded-full bg-[#FBE4DF] px-2.5 py-0.5 font-bold text-[#B03A24]">
+                              {MISTAKE_TYPE_LABEL[card.mistake_type] ??
+                                card.mistake_type}
+                            </span>
+                          )}
+                          <span className="font-medium text-[#8A7766]">
+                            {formatDate(card.created_at)}
+                          </span>
+                        </div>
+
+                        <div className="flex items-center gap-2">
+                          <button
+                            type="button"
+                            disabled={isGotIt || isPending}
+                            onClick={() => void toggleStatus(card, "got_it")}
+                            className={`rounded-xl border px-3.5 py-1.5 text-xs font-bold transition-colors disabled:cursor-default ${
+                              isGotIt
+                                ? "border-[#B9D3BE] bg-[#E5F2E8] text-[#2F6842]"
+                                : "border-[#E4D6C8] bg-[#FFFDF9] text-[#3D3129] hover:bg-[#F5ECE2]"
+                            }`}
+                          >
+                            Got it
+                          </button>
+                          <button
+                            type="button"
+                            disabled={isUnsure || isPending}
+                            onClick={() =>
+                              void toggleStatus(card, "still_unsure")
+                            }
+                            className={`rounded-xl border px-3.5 py-1.5 text-xs font-bold transition-colors disabled:cursor-default ${
+                              isUnsure
+                                ? "border-[#D8CBB9] bg-[#EAE2D7] text-[#3D3129]"
+                                : "border-[#E4D6C8] bg-[#FFFDF9] text-[#3D3129] hover:bg-[#F5ECE2]"
+                            }`}
+                          >
+                            Still unsure
+                          </button>
+                        </div>
+                      </div>
+                    </article>
+                  );
+                })}
+              </div>
+            </section>
+          )}
+        </>
+      )}
     </div>
   );
 }
