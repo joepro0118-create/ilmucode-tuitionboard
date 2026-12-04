@@ -31,7 +31,7 @@ import type { BoardOp, Camera, Stroke, WorldRect } from "@/lib/board-types";
 import { isSharedNote } from "@/lib/note-types";
 import type { SharedNote } from "@/lib/note-types";
 
-type Tool = "pen" | "eraser" | "hand" | "select";
+type Tool = "pen" | "eraser" | "move" | "select";
 
 const PROGRESS_THROTTLE_MS = 40;
 const ERASER_COLOR = "#ffffff"; // white on offscreen PNG crops
@@ -144,6 +144,93 @@ function drawSelectionWorld(
     ctx.strokeRect(rect.x, rect.y, rect.w, rect.h);
   }
   ctx.restore();
+}
+
+function drawMoveBoxWorld(
+  ctx: CanvasRenderingContext2D,
+  rect: WorldRect,
+  zoom: number,
+  isMarquee: boolean
+) {
+  ctx.save();
+  ctx.strokeStyle = isMarquee ? "#5C4E43" : "#2563EB";
+  ctx.lineWidth = 1.5 / zoom;
+  ctx.setLineDash(isMarquee ? [5 / zoom, 4 / zoom] : [6 / zoom, 3 / zoom]);
+  ctx.fillStyle = isMarquee
+    ? "rgba(92, 78, 67, 0.07)"
+    : "rgba(37, 99, 235, 0.06)";
+  if (typeof ctx.roundRect === "function") {
+    ctx.beginPath();
+    ctx.roundRect(rect.x, rect.y, rect.w, rect.h, 6 / zoom);
+    ctx.fill();
+    ctx.stroke();
+  } else {
+    ctx.fillRect(rect.x, rect.y, rect.w, rect.h);
+    ctx.strokeRect(rect.x, rect.y, rect.w, rect.h);
+  }
+  if (!isMarquee) {
+    // Draw small corner handles so the user clearly sees the selection is movable.
+    ctx.setLineDash([]);
+    ctx.fillStyle = "#FFFDF9";
+    ctx.strokeStyle = "#2563EB";
+    const r = 4 / zoom;
+    const corners: [number, number][] = [
+      [rect.x, rect.y],
+      [rect.x + rect.w, rect.y],
+      [rect.x, rect.y + rect.h],
+      [rect.x + rect.w, rect.y + rect.h],
+    ];
+    for (const [cx, cy] of corners) {
+      ctx.beginPath();
+      ctx.rect(cx - r, cy - r, r * 2, r * 2);
+      ctx.fill();
+      ctx.stroke();
+    }
+  }
+  ctx.restore();
+}
+
+function pointInRect(px: number, py: number, rect: WorldRect, pad = 0): boolean {
+  return (
+    px >= rect.x - pad &&
+    px <= rect.x + rect.w + pad &&
+    py >= rect.y - pad &&
+    py <= rect.y + rect.h + pad
+  );
+}
+
+function strokeNearPoint(stroke: Stroke, px: number, py: number, tol: number): boolean {
+  const b = getStrokeBounds(stroke);
+  if (!b) return false;
+  if (px < b.minX - tol || px > b.maxX + tol || py < b.minY - tol || py > b.maxY + tol) {
+    return false;
+  }
+  const hitR = tol + stroke.width / 2;
+  const hitR2 = hitR * hitR;
+  for (const [sx, sy] of stroke.points) {
+    const dx = sx - px;
+    const dy = sy - py;
+    if (dx * dx + dy * dy <= hitR2) return true;
+  }
+  return false;
+}
+
+function computeStrokesUnionRect(strokes: Stroke[], ids: Set<string>): WorldRect | null {
+  let minX = Infinity;
+  let minY = Infinity;
+  let maxX = -Infinity;
+  let maxY = -Infinity;
+  for (const s of strokes) {
+    if (!ids.has(s.id)) continue;
+    const b = getStrokeBounds(s);
+    if (!b) continue;
+    if (b.minX < minX) minX = b.minX;
+    if (b.minY < minY) minY = b.minY;
+    if (b.maxX > maxX) maxX = b.maxX;
+    if (b.maxY > maxY) maxY = b.maxY;
+  }
+  if (!isFinite(minX) || !isFinite(minY)) return null;
+  return { x: minX, y: minY, w: maxX - minX, h: maxY - minY };
 }
 
 /**
@@ -270,6 +357,19 @@ export default function Board({
     null
   );
 
+  // Move / Select-strokes tool tracking.
+  const selectedStrokeIdsRef = useRef<Set<string>>(new Set());
+  const moveBoundsRef = useRef<WorldRect | null>(null);
+  const marqueeStartRef = useRef<[number, number] | null>(null);
+  const marqueeRectRef = useRef<WorldRect | null>(null);
+  const moveDragRef = useRef<{
+    pointerId: number;
+    startWorld: [number, number];
+    origStrokes: Map<string, Stroke>;
+    origBounds: WorldRect;
+  } | null>(null);
+  const lastMoveBroadcastAtRef = useRef(0);
+
   // Pan & touch pinch tracking.
   const spaceHeldRef = useRef(false);
   const panRef = useRef<{
@@ -298,6 +398,8 @@ export default function Board({
   const [persistError, setPersistError] = useState<string | null>(null);
   const [spaceHeld, setSpaceHeld] = useState<boolean>(false);
   const [isPanning, setIsPanning] = useState<boolean>(false);
+  const [isMovingStrokes, setIsMovingStrokes] = useState<boolean>(false);
+  const [hoveringMoveBox, setHoveringMoveBox] = useState<boolean>(false);
   const [canUndo, setCanUndo] = useState<boolean>(() =>
     strokesRef.current.some((s) => s.authorId === userId)
   );
@@ -379,6 +481,11 @@ export default function Board({
     const rect = dragRectRef.current ?? selectionRef.current;
     if (rect) {
       drawSelectionWorld(ctx, rect, cam.zoom);
+    }
+    if (marqueeRectRef.current) {
+      drawMoveBoxWorld(ctx, marqueeRectRef.current, cam.zoom, true);
+    } else if (moveBoundsRef.current) {
+      drawMoveBoxWorld(ctx, moveBoundsRef.current, cam.zoom, false);
     }
   }, []);
 
@@ -529,14 +636,21 @@ export default function Board({
     }
     const ops = (rows ?? []).map((row) => row.data).filter(isBoardOp);
     const reloaded = applyOps(ops);
-    // Race guard: preserve only genuinely in-flight local strokes (new or redone)
+    // Race guard: preserve any genuinely in-flight local strokes (new, redone, or moved)
     // that haven't finished persisting yet (so a tutor Clear while away clears).
-    const preserved = strokesRef.current.filter(
-      (s) =>
-        pendingStrokeIdsRef.current.has(s.id) &&
-        !reloaded.some((n) => n.id === s.id)
-    );
-    strokesRef.current = [...reloaded, ...preserved];
+    const reloadedById = new Map(reloaded.map((s) => [s.id, s]));
+    for (const s of strokesRef.current) {
+      if (pendingStrokeIdsRef.current.has(s.id)) {
+        reloadedById.set(s.id, s);
+      }
+    }
+    strokesRef.current = [...reloadedById.values()];
+    if (selectedStrokeIdsRef.current.size > 0) {
+      moveBoundsRef.current = computeStrokesUnionRect(
+        strokesRef.current,
+        selectedStrokeIdsRef.current
+      );
+    }
     syncUndoRedoState();
     scheduleDraw();
     const { data: room, error: roomError } = await supabase
@@ -577,8 +691,28 @@ export default function Board({
         const stroke = msg.payload?.stroke;
         if (!isStroke(stroke)) return;
         remoteDraftsRef.current.delete(stroke.id);
-        if (!strokesRef.current.some((s) => s.id === stroke.id)) {
+        const idx = strokesRef.current.findIndex((s) => s.id === stroke.id);
+        if (idx >= 0) {
+          const next = [...strokesRef.current];
+          next[idx] = stroke;
+          strokesRef.current = next;
+        } else {
           strokesRef.current = [...strokesRef.current, stroke];
+        }
+        scheduleDraw();
+      })
+      .on("broadcast", { event: "strokes_move" }, (msg) => {
+        const moved = msg.payload?.strokes;
+        if (!Array.isArray(moved)) return;
+        const valid = moved.filter(isStroke);
+        if (valid.length === 0) return;
+        const byId = new Map(valid.map((s) => [s.id, s]));
+        strokesRef.current = strokesRef.current.map((s) => byId.get(s.id) ?? s);
+        if (selectedStrokeIdsRef.current.size > 0) {
+          moveBoundsRef.current = computeStrokesUnionRect(
+            strokesRef.current,
+            selectedStrokeIdsRef.current
+          );
         }
         scheduleDraw();
       })
@@ -721,6 +855,35 @@ export default function Board({
     void persistOp({ v: 2, type: "stroke", stroke });
   }
 
+  const clearMoveSelection = useCallback(() => {
+    selectedStrokeIdsRef.current = new Set();
+    moveBoundsRef.current = null;
+    marqueeStartRef.current = null;
+    marqueeRectRef.current = null;
+    moveDragRef.current = null;
+    setIsMovingStrokes(false);
+    setHoveringMoveBox(false);
+    scheduleDraw();
+  }, [scheduleDraw]);
+
+  function selectTool(next: Tool) {
+    if (next !== "move") {
+      clearMoveSelection();
+    }
+    setTool(next);
+  }
+
+  function maybeBroadcastMove(strokes: Stroke[]) {
+    const now = performance.now();
+    if (now - lastMoveBroadcastAtRef.current < PROGRESS_THROTTLE_MS) return;
+    lastMoveBroadcastAtRef.current = now;
+    channelRef.current?.send({
+      type: "broadcast",
+      event: "strokes_move",
+      payload: { strokes },
+    });
+  }
+
   function handlePointerDown(e: React.PointerEvent<HTMLCanvasElement>) {
     const canvas = canvasRef.current;
     if (!canvas) return;
@@ -733,6 +896,10 @@ export default function Board({
       currentStrokeRef.current = null;
       dragStartRef.current = null;
       dragRectRef.current = null;
+      marqueeStartRef.current = null;
+      marqueeRectRef.current = null;
+      moveDragRef.current = null;
+      setIsMovingStrokes(false);
       panRef.current = null;
       setIsPanning(false);
       const pts = [...activePointersRef.current.values()];
@@ -749,10 +916,9 @@ export default function Board({
     }
     if (activePointersRef.current.size > 2) return;
 
-    // Middle-mouse drag, Hand tool, or Space+drag: pan camera.
+    // Middle-mouse drag or Space+drag: pan camera.
     const shouldPan =
-      e.button === 1 ||
-      (e.button === 0 && (tool === "hand" || spaceHeldRef.current));
+      e.button === 1 || (e.button === 0 && spaceHeldRef.current);
     if (shouldPan) {
       e.preventDefault();
       canvas.setPointerCapture(e.pointerId);
@@ -785,8 +951,45 @@ export default function Board({
       return;
     }
 
-    // Locked board: only the tutor can draw.
+    // Locked board: only the tutor can draw or move strokes.
     if (locked && !isTutor) return;
+
+    if (tool === "move") {
+      canvas.setPointerCapture(e.pointerId);
+      const pad = 8 / cameraRef.current.zoom;
+      if (
+        moveBoundsRef.current &&
+        selectedStrokeIdsRef.current.size > 0 &&
+        pointInRect(worldPos[0], worldPos[1], moveBoundsRef.current, pad)
+      ) {
+        // Start dragging the selected strokes.
+        const origStrokes = new Map<string, Stroke>();
+        for (const s of strokesRef.current) {
+          if (selectedStrokeIdsRef.current.has(s.id)) {
+            origStrokes.set(s.id, {
+              ...s,
+              points: s.points.map(([px, py]) => [px, py]),
+            });
+          }
+        }
+        moveDragRef.current = {
+          pointerId: e.pointerId,
+          startWorld: worldPos,
+          origStrokes,
+          origBounds: { ...moveBoundsRef.current },
+        };
+        setIsMovingStrokes(true);
+        return;
+      }
+
+      // Otherwise start a new marquee selection box.
+      selectedStrokeIdsRef.current = new Set();
+      moveBoundsRef.current = null;
+      marqueeStartRef.current = worldPos;
+      marqueeRectRef.current = { x: worldPos[0], y: worldPos[1], w: 0, h: 0 };
+      scheduleDraw();
+      return;
+    }
 
     canvas.setPointerCapture(e.pointerId);
     currentStrokeRef.current = {
@@ -826,7 +1029,7 @@ export default function Board({
       return;
     }
 
-    // Single-pointer pan (Hand / Space / middle-mouse).
+    // Single-pointer pan (Space / middle-mouse).
     if (panRef.current && panRef.current.pointerId === e.pointerId) {
       const pan = panRef.current;
       const cam = cameraRef.current;
@@ -839,6 +1042,48 @@ export default function Board({
     }
 
     const worldPos = screenToWorld(sx, sy, cameraRef.current);
+
+    // Dragging selected strokes.
+    if (moveDragRef.current && moveDragRef.current.pointerId === e.pointerId) {
+      const drag = moveDragRef.current;
+      const dx = worldPos[0] - drag.startWorld[0];
+      const dy = worldPos[1] - drag.startWorld[1];
+      const movedList: Stroke[] = [];
+      strokesRef.current = strokesRef.current.map((s) => {
+        const orig = drag.origStrokes.get(s.id);
+        if (!orig) return s;
+        const translated: Stroke = {
+          ...orig,
+          points: orig.points.map(([px, py]) => [px + dx, py + dy]),
+        };
+        movedList.push(translated);
+        return translated;
+      });
+      moveBoundsRef.current = {
+        x: drag.origBounds.x + dx,
+        y: drag.origBounds.y + dy,
+        w: drag.origBounds.w,
+        h: drag.origBounds.h,
+      };
+      scheduleDraw();
+      if (movedList.length > 0) {
+        maybeBroadcastMove(movedList);
+      }
+      return;
+    }
+
+    // Dragging a marquee selection box.
+    if (marqueeStartRef.current && marqueeRectRef.current) {
+      const start = marqueeStartRef.current;
+      marqueeRectRef.current = {
+        x: Math.min(start[0], worldPos[0]),
+        y: Math.min(start[1], worldPos[1]),
+        w: Math.abs(worldPos[0] - start[0]),
+        h: Math.abs(worldPos[1] - start[1]),
+      };
+      scheduleDraw();
+      return;
+    }
 
     if (dragStartRef.current && dragRectRef.current) {
       const start = dragStartRef.current;
@@ -853,7 +1098,21 @@ export default function Board({
     }
 
     const stroke = currentStrokeRef.current;
-    if (!stroke) return;
+    if (!stroke) {
+      // Hover cursor feedback when over selected strokes in move mode.
+      if (tool === "move" && moveBoundsRef.current) {
+        const over = pointInRect(
+          worldPos[0],
+          worldPos[1],
+          moveBoundsRef.current,
+          8 / cameraRef.current.zoom
+        );
+        if (over !== hoveringMoveBox) setHoveringMoveBox(over);
+      } else if (hoveringMoveBox) {
+        setHoveringMoveBox(false);
+      }
+      return;
+    }
     const last = stroke.points[stroke.points.length - 1];
     // Drop sub-pixel jitter (~1.5 screen px) so stroke payloads stay small.
     const minWorldDelta = 1.5 / cameraRef.current.zoom;
@@ -884,6 +1143,80 @@ export default function Board({
       return;
     }
 
+    if (moveDragRef.current && moveDragRef.current.pointerId === e.pointerId) {
+      const drag = moveDragRef.current;
+      moveDragRef.current = null;
+      setIsMovingStrokes(false);
+      const [sx, sy] = getScreenPos(e);
+      const worldPos = screenToWorld(sx, sy, cameraRef.current);
+      const movedDist = Math.hypot(
+        worldPos[0] - drag.startWorld[0],
+        worldPos[1] - drag.startWorld[1]
+      );
+      if (movedDist > 0.5) {
+        const movedStrokes = strokesRef.current.filter((s) =>
+          drag.origStrokes.has(s.id)
+        );
+        if (movedStrokes.length > 0) {
+          channelRef.current?.send({
+            type: "broadcast",
+            event: "strokes_move",
+            payload: { strokes: movedStrokes },
+          });
+          for (const s of movedStrokes) {
+            void persistOp({ v: 2, type: "stroke", stroke: s });
+          }
+        }
+      }
+      scheduleDraw();
+      return;
+    }
+
+    if (marqueeStartRef.current && marqueeRectRef.current) {
+      const rect = marqueeRectRef.current;
+      const clickPos = marqueeStartRef.current;
+      marqueeStartRef.current = null;
+      marqueeRectRef.current = null;
+
+      const minDrag = 8 / cameraRef.current.zoom;
+      const picked = new Set<string>();
+      if (Math.max(rect.w, rect.h) < minDrag) {
+        // Click select: pick topmost stroke under the cursor.
+        const tol = 12 / cameraRef.current.zoom;
+        for (let i = strokesRef.current.length - 1; i >= 0; i--) {
+          const s = strokesRef.current[i];
+          if (s.tool === "eraser") continue;
+          if (strokeNearPoint(s, clickPos[0], clickPos[1], tol)) {
+            picked.add(s.id);
+            break;
+          }
+        }
+      } else {
+        // Marquee select: pick all strokes intersecting the dragged rectangle.
+        const mqBounds: Bounds = {
+          minX: rect.x,
+          minY: rect.y,
+          maxX: rect.x + rect.w,
+          maxY: rect.y + rect.h,
+        };
+        for (const s of strokesRef.current) {
+          if (s.tool === "eraser") continue;
+          const b = getStrokeBounds(s);
+          if (b && boundsIntersect(b, mqBounds)) {
+            picked.add(s.id);
+          }
+        }
+      }
+
+      selectedStrokeIdsRef.current = picked;
+      moveBoundsRef.current = computeStrokesUnionRect(
+        strokesRef.current,
+        picked
+      );
+      scheduleDraw();
+      return;
+    }
+
     if (dragStartRef.current) {
       finishSelectionDrag();
       return;
@@ -906,6 +1239,18 @@ export default function Board({
       panRef.current = null;
       setIsPanning(false);
     }
+    if (moveDragRef.current && moveDragRef.current.pointerId === e.pointerId) {
+      // Revert to original positions on cancel.
+      const drag = moveDragRef.current;
+      strokesRef.current = strokesRef.current.map(
+        (s) => drag.origStrokes.get(s.id) ?? s
+      );
+      moveBoundsRef.current = drag.origBounds;
+      moveDragRef.current = null;
+      setIsMovingStrokes(false);
+    }
+    marqueeStartRef.current = null;
+    marqueeRectRef.current = null;
     currentStrokeRef.current = null;
     dragStartRef.current = null;
     dragRectRef.current = null;
@@ -1025,8 +1370,9 @@ export default function Board({
     }
 
     function onKeyDown(e: KeyboardEvent) {
-      if (e.key === "Escape" && isTutor) {
-        dismissSelection();
+      if (e.key === "Escape") {
+        if (isTutor) dismissSelection();
+        clearMoveSelection();
         return;
       }
       if (isEditing(e.target)) return;
@@ -1082,6 +1428,7 @@ export default function Board({
     redoStackRef.current = [];
     remoteDraftsRef.current.clear();
     currentStrokeRef.current = null;
+    clearMoveSelection();
     syncUndoRedoState();
     scheduleDraw();
     channelRef.current?.send({
@@ -1139,11 +1486,17 @@ export default function Board({
 
   const canvasCursor = isPanning
     ? "grabbing"
-    : tool === "hand" || spaceHeld
+    : spaceHeld
       ? "grab"
-      : tool === "select"
-        ? "crosshair"
-        : "default";
+      : isMovingStrokes
+        ? "grabbing"
+        : tool === "move"
+          ? hoveringMoveBox
+            ? "move"
+            : "default"
+          : tool === "select"
+            ? "crosshair"
+            : "default";
 
   const checkingScreenPos = checkingRect
     ? worldToScreen(checkingRect.x, checkingRect.y, camera)
@@ -1215,23 +1568,32 @@ export default function Board({
           <button
             type="button"
             className={toolBtnClass(tool === "pen")}
-            onClick={() => setTool("pen")}
+            onClick={() => selectTool("pen")}
           >
             Pen
           </button>
           <button
             type="button"
             className={toolBtnClass(tool === "eraser")}
-            onClick={() => setTool("eraser")}
+            onClick={() => selectTool("eraser")}
           >
             Eraser
           </button>
           <button
             type="button"
-            className={toolBtnClass(tool === "hand")}
-            onClick={() => setTool("hand")}
+            title="Select and move drawings (hold Space to pan)"
+            className={`inline-flex items-center gap-1.5 ${toolBtnClass(tool === "move")}`}
+            onClick={() => selectTool("move")}
           >
-            Hand
+            <svg
+              viewBox="0 0 16 16"
+              className="h-3.5 w-3.5 shrink-0"
+              fill="currentColor"
+              aria-hidden="true"
+            >
+              <path d="M3 2l10 5.5-4.3 1.4L7.3 13 3 2z" />
+            </svg>
+            Select
           </button>
           {isTutor && (
             <button
@@ -1241,7 +1603,7 @@ export default function Board({
                   ? "bg-[#9E4524] ring-2 ring-[#B5532F]/35"
                   : "bg-[#B5532F] hover:bg-[#9E4524]"
               }`}
-              onClick={() => setTool("select")}
+              onClick={() => selectTool("select")}
             >
               Review a step
             </button>
