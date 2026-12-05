@@ -2,8 +2,7 @@ import Link from "next/link";
 import { notFound, redirect } from "next/navigation";
 import { createClient } from "@/lib/supabase/server";
 import RoomWorkspace from "@/components/RoomWorkspace";
-import { isBoardOp } from "@/lib/board-types";
-import type { BoardOp } from "@/lib/board-types";
+import { fetchAllBoardOps } from "@/lib/board-ops-db";
 import { isSharedNote } from "@/lib/note-types";
 import type { RoomStudent, SharedNote } from "@/lib/note-types";
 
@@ -48,12 +47,18 @@ export default async function RoomPage({
   // Tutors can only view rooms they own.
   if (profile.role === "tutor" && !isOwnerTutor) {
     return (
-      <main className="p-4">
-        <h1 className="mb-2 text-xl font-bold">Access denied</h1>
-        <p className="mb-4 text-sm">Tutors can only view their own rooms.</p>
-        <Link href="/dashboard" className="underline">
-          Back to dashboard
-        </Link>
+      <main className="flex min-h-screen items-center justify-center bg-[#FBF6EF] px-5 py-10 text-[#3A2F2A]">
+        <div className="card w-full max-w-md p-7 text-center sm:p-8">
+          <h1 className="text-xl font-extrabold tracking-tight text-[#3A2F2A]">
+            Access denied
+          </h1>
+          <p className="mt-2 text-sm text-[#7A6A5E]">
+            Tutors can only open rooms they created.
+          </p>
+          <Link href="/dashboard" className="btn btn-primary mt-6 w-full py-2.5">
+            Back to dashboard
+          </Link>
+        </div>
       </main>
     );
   }
@@ -85,16 +90,9 @@ export default async function RoomPage({
     }));
   }
 
-  // Load the full board for late joiners / refreshes (replayed client-side
-  // via applyOps). Validate each row's data safely.
-  const { data: strokeRows } = await supabase
-    .from("board_strokes")
-    .select("data")
-    .eq("room_id", room.id)
-    .order("created_at", { ascending: true });
-  const initialOps: BoardOp[] = (strokeRows ?? [])
-    .map((row) => (row.data ?? null) as unknown)
-    .filter(isBoardOp);
+  // Load the full board for late joiners / refreshes (paginated past 1,000
+  // rows, then replayed client-side via applyOps).
+  const { ops: initialOps } = await fetchAllBoardOps(supabase, room.id);
 
   // Load previously shared notes (tutor and joined students can SELECT via
   // RLS; for students the room_members upsert above has already run so the
@@ -113,6 +111,7 @@ export default async function RoomPage({
       <RoomWorkspace
         roomId={room.id}
         userId={user.id}
+        userName={profile.name}
         isTutor={isOwnerTutor}
         initialLocked={room.locked}
         initialOps={initialOps}

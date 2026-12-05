@@ -7,6 +7,28 @@ import { reviewHandwriting } from "@/lib/ai";
 // so a tampered client can never retarget the AI prompt.
 
 const MAX_IMAGE_BASE64_LENGTH = 5_500_000; // ~4MB decoded
+const RATE_WINDOW_MS = 60_000;
+const MAX_REVIEWS_PER_WINDOW = 12;
+const reviewTimestampsByUser = new Map<string, number[]>();
+
+function checkAndRecordRateLimit(userId: string): boolean {
+  const now = Date.now();
+  const cutoff = now - RATE_WINDOW_MS;
+  for (const [id, stamps] of reviewTimestampsByUser.entries()) {
+    const pruned = stamps.filter((t) => t > cutoff);
+    if (pruned.length === 0) {
+      reviewTimestampsByUser.delete(id);
+    } else if (pruned.length !== stamps.length) {
+      reviewTimestampsByUser.set(id, pruned);
+    }
+  }
+  const current = reviewTimestampsByUser.get(userId) ?? [];
+  if (current.length >= MAX_REVIEWS_PER_WINDOW) {
+    return false;
+  }
+  reviewTimestampsByUser.set(userId, [...current, now]);
+  return true;
+}
 
 const ALLOWED_MIME_TYPES = new Set([
   "image/png",
@@ -32,6 +54,16 @@ export async function POST(request: Request) {
 
   if (!profile || profile.role !== "tutor") {
     return NextResponse.json({ error: "Forbidden" }, { status: 403 });
+  }
+
+  if (!checkAndRecordRateLimit(user.id)) {
+    return NextResponse.json(
+      {
+        error:
+          "Too many AI checks in a short time — please wait a few seconds and try again.",
+      },
+      { status: 429 }
+    );
   }
 
   let body: unknown;
@@ -97,6 +129,7 @@ export async function POST(request: Request) {
     subject: room.subject,
     form: room.form,
     chapter: room.chapter,
+    signal: request.signal,
   });
 
   return NextResponse.json(result, { status: 200 });

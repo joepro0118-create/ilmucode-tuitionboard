@@ -8,10 +8,10 @@ import SelectField from "@/components/SelectField";
 
 export default function NewRoomForm() {
   const router = useRouter();
-  const [subject, setSubject] = useState<string>(SUBJECTS[0]);
+  const [subject, setSubject] = useState<string>("Chemistry");
   const [form, setForm] = useState<number>(FORMS[0]);
   const [chapter, setChapter] = useState<string>(
-    () => getChapters(SUBJECTS[0], FORMS[0])[0] ?? ""
+    () => getChapters("Chemistry", FORMS[0])[0] ?? ""
   );
   const [error, setError] = useState<string | null>(null);
   const [submitting, setSubmitting] = useState(false);

@@ -51,18 +51,23 @@ export function worldToScreen(
 export interface Stroke {
   id: string;
   authorId: string;
-  tool: "pen" | "eraser";
+  tool: "pen" | "eraser" | "text";
   color: string;
-  width: number; // world CSS px at zoom 1 (v2)
+  /** World CSS px at zoom 1: stroke width for pen/eraser, font size for text. */
+  width: number;
   points: Point[];
+  /** Multi-line text content when tool === "text". */
+  text?: string;
 }
 
 export type BoardOp =
   | { v?: 2; type: "stroke"; stroke: Stroke }
+  | { v?: 2; type: "strokes"; strokes: Stroke[] }
   | { v?: 2; type: "undo"; strokeId: string };
 
 export const PEN_COLORS: string[] = ["#111827", "#dc2626", "#2563eb"];
 export const PEN_WIDTHS = { thin: 3, thick: 7 };
+export const TEXT_SIZES = { small: 18, large: 28 };
 export const ERASER_WIDTH = 28;
 
 /** Convert a legacy v1 stroke (normalised [0..1]) into world units. */
@@ -82,6 +87,14 @@ export function normalizeBoardOp(op: BoardOp): BoardOp {
   if (op.type === "undo") {
     return { v: 2, type: "undo", strokeId: op.strokeId };
   }
+  if (op.type === "strokes") {
+    return {
+      v: 2,
+      type: "strokes",
+      strokes:
+        op.v === 2 ? op.strokes : op.strokes.map((s) => migrateLegacyStroke(s)),
+    };
+  }
   if (op.v === 2) return op;
   return {
     v: 2,
@@ -92,7 +105,7 @@ export function normalizeBoardOp(op: BoardOp): BoardOp {
 
 /**
  * Replay a board op log in order (converting any legacy v1 ops to world units):
- * - "stroke" ops add (or replace, deduplicating by) stroke.id.
+ * - "stroke" / "strokes" ops add (or replace, deduplicating by) stroke.id.
  * - "undo" ops remove the stroke with that id.
  */
 export function applyOps(ops: BoardOp[]): Stroke[] {
@@ -101,6 +114,10 @@ export function applyOps(ops: BoardOp[]): Stroke[] {
     const op = normalizeBoardOp(rawOp);
     if (op.type === "undo") {
       strokesById.delete(op.strokeId);
+    } else if (op.type === "strokes") {
+      for (const s of op.strokes) {
+        strokesById.set(s.id, s);
+      }
     } else {
       strokesById.set(op.stroke.id, op.stroke);
     }
@@ -112,10 +129,18 @@ export function applyOps(ops: BoardOp[]): Stroke[] {
 export function isStroke(value: unknown): value is Stroke {
   if (!value || typeof value !== "object") return false;
   const s = value as Record<string, unknown>;
+  const validTool =
+    s.tool === "pen" || s.tool === "eraser" || s.tool === "text";
+  if (!validTool) return false;
+  if (
+    s.tool === "text" &&
+    (typeof s.text !== "string" || s.text.length === 0)
+  ) {
+    return false;
+  }
   return (
     typeof s.id === "string" &&
     typeof s.authorId === "string" &&
-    (s.tool === "pen" || s.tool === "eraser") &&
     typeof s.color === "string" &&
     typeof s.width === "number" &&
     Array.isArray(s.points) &&
@@ -134,6 +159,13 @@ export function isBoardOp(value: unknown): value is BoardOp {
   if (!value || typeof value !== "object") return false;
   const v = value as Record<string, unknown>;
   if (v.type === "undo") return typeof v.strokeId === "string";
+  if (v.type === "strokes") {
+    return (
+      Array.isArray(v.strokes) &&
+      v.strokes.length > 0 &&
+      v.strokes.every(isStroke)
+    );
+  }
   if (v.type === "stroke") return isStroke(v.stroke);
   return false;
 }

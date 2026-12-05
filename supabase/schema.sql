@@ -25,6 +25,38 @@ create policy "profiles_insert_own" on profiles
 create policy "profiles_update_own" on profiles
   for update to authenticated using (auth.uid() = id) with check (auth.uid() = id);
 
+-- Security-definer helper for role checks without RLS recursion on profiles.
+create or replace function public.current_user_role()
+returns text
+language sql
+stable
+security definer
+set search_path = public
+as $$
+  select role from public.profiles where id = auth.uid();
+$$;
+
+-- Prevent users from escalating their own profile role (e.g. student -> tutor).
+create or replace function public.prevent_profile_role_change()
+returns trigger
+language plpgsql
+security definer
+set search_path = public
+as $$
+begin
+  if new.role is distinct from old.role then
+    raise exception 'Changing profile role is not allowed';
+  end if;
+  return new;
+end;
+$$;
+
+drop trigger if exists trg_prevent_profile_role_change on profiles;
+create trigger trg_prevent_profile_role_change
+  before update on profiles
+  for each row
+  execute function public.prevent_profile_role_change();
+
 -- ============ rooms ============
 create table if not exists rooms (
   id uuid primary key default gen_random_uuid(),
@@ -46,7 +78,9 @@ create policy "rooms_select_authenticated" on rooms
 
 -- Tutors can INSERT rooms where they are the tutor.
 create policy "rooms_insert_own_tutor" on rooms
-  for insert to authenticated with check (tutor_id = auth.uid());
+  for insert to authenticated with check (
+    tutor_id = auth.uid() and public.current_user_role() = 'tutor'
+  );
 
 -- Tutors can UPDATE their own rooms.
 create policy "rooms_update_own_tutor" on rooms
@@ -70,7 +104,9 @@ alter table room_members enable row level security;
 
 -- Students can INSERT their own membership rows.
 create policy "room_members_insert_own_student" on room_members
-  for insert to authenticated with check (student_id = auth.uid());
+  for insert to authenticated with check (
+    student_id = auth.uid() and public.current_user_role() = 'student'
+  );
 
 -- Students can SELECT their own membership rows.
 create policy "room_members_select_own_student" on room_members
@@ -95,13 +131,41 @@ create table if not exists board_strokes (
 
 alter table board_strokes enable row level security;
 
--- Any authenticated user can read strokes (needed to load the board on join/refresh).
-create policy "board_strokes_select_authenticated" on board_strokes
-  for select to authenticated using (true);
+-- The room's tutor or a joined student can read strokes.
+create policy "board_strokes_select_tutor_or_member" on board_strokes
+  for select to authenticated using (
+    exists (
+      select 1 from rooms r
+      where r.id = board_strokes.room_id and r.tutor_id = auth.uid()
+    )
+    or exists (
+      select 1 from room_members rm
+      where rm.room_id = board_strokes.room_id and rm.student_id = auth.uid()
+    )
+  );
 
--- Any authenticated user can insert strokes (tutor lock is enforced in the app).
-create policy "board_strokes_insert_authenticated" on board_strokes
-  for insert to authenticated with check (true);
+-- The room's tutor, or a joined student when the board is unlocked, can insert strokes.
+create policy "board_strokes_insert_unlocked_member_or_tutor" on board_strokes
+  for insert to authenticated with check (
+    exists (
+      select 1 from rooms r
+      where r.id = board_strokes.room_id
+        and (
+          r.tutor_id = auth.uid()
+          or (
+            not r.locked
+            and exists (
+              select 1 from room_members rm
+              where rm.room_id = board_strokes.room_id
+                and rm.student_id = auth.uid()
+            )
+          )
+        )
+    )
+  );
+
+create index if not exists idx_board_strokes_room_created
+  on board_strokes (room_id, created_at, id);
 
 -- The room's tutor can DELETE strokes (e.g. clear board / undo).
 create policy "board_strokes_delete_room_tutor" on board_strokes
@@ -228,5 +292,16 @@ create policy "vault_images_select_own_student" on storage.objects
     and exists (
       select 1 from vault_cards vc
       where vc.image_url = name and vc.student_id = auth.uid()
+    )
+  );
+
+-- Tutors can delete images in rooms they own (e.g. rollback cleanup on insert failure).
+create policy "vault_images_delete_room_tutor" on storage.objects
+  for delete to authenticated using (
+    bucket_id = 'vault-images'
+    and exists (
+      select 1 from rooms r
+      where r.id::text = (storage.foldername(name))[1]
+        and r.tutor_id = auth.uid()
     )
   );

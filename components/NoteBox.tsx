@@ -11,7 +11,7 @@
 
 import { useEffect, useRef, useState } from "react";
 import type { ReviewVerdict } from "@/lib/ai"; // type-only (server module)
-import { DEFAULT_CAMERA, worldToScreen } from "@/lib/board-types";
+import { DEFAULT_CAMERA, screenToWorld, worldToScreen } from "@/lib/board-types";
 import type { Camera } from "@/lib/board-types";
 import { getChapters } from "@/lib/chapters";
 import type { NoteItem, RoomStudent } from "@/lib/note-types";
@@ -113,6 +113,19 @@ export default function NoteBox({
   } | null>(null);
 
   const [dragging, setDragging] = useState(false);
+  const [viewport, setViewport] = useState<{ w: number; h: number }>({
+    w: 0,
+    h: 0,
+  });
+
+  useEffect(() => {
+    function updateViewport() {
+      setViewport({ w: window.innerWidth, h: window.innerHeight });
+    }
+    updateViewport();
+    window.addEventListener("resize", updateViewport);
+    return () => window.removeEventListener("resize", updateViewport);
+  }, []);
 
   // ---- Save-to-Vault inline bar state (tutor only) ----
   const [vaultOpen, setVaultOpen] = useState(false);
@@ -168,18 +181,58 @@ export default function NoteBox({
     e.stopPropagation();
   }
 
+  const sharedStyle = shared;
+  const minimized = note.minimized;
+
+  const effectiveW =
+    viewport.w > 0
+      ? Math.min(note.w, Math.max(MIN_W, viewport.w - 24))
+      : note.w;
+  const rawTargetH = vaultOpen ? Math.max(note.h, 360) : note.h;
+  const effectiveH =
+    viewport.h > 0
+      ? Math.min(rawTargetH, Math.max(MIN_H, viewport.h - 120))
+      : rawTargetH;
+
+  const [rawScreenX, rawScreenY] = worldToScreen(note.x, note.y, camera);
+  let screenX = rawScreenX;
+  let screenY = rawScreenY;
+  if (viewport.w > 0 && viewport.h > 0) {
+    const viewWorldW = viewport.w / camera.zoom;
+    const viewWorldH = viewport.h / camera.zoom;
+    const padWorld = 80 / camera.zoom;
+    const rectNearViewport =
+      note.rect.x + note.rect.w >= camera.x - padWorld &&
+      note.rect.x <= camera.x + viewWorldW + padWorld &&
+      note.rect.y + note.rect.h >= camera.y - padWorld &&
+      note.rect.y <= camera.y + viewWorldH + padWorld;
+    if (rectNearViewport || dragging) {
+      const boxW = minimized ? Math.min(240, viewport.w - 24) : effectiveW;
+      const boxH = minimized ? 56 : effectiveH;
+      const maxX = Math.max(12, viewport.w - boxW - 12);
+      const maxY = Math.max(12, viewport.h - boxH - 12);
+      screenX = Math.min(Math.max(12, rawScreenX), maxX);
+      screenY = Math.min(Math.max(12, rawScreenY), maxY);
+    }
+  }
+
   function handleTitlePointerDown(e: React.PointerEvent<HTMLDivElement>) {
     stop(e);
     if (e.button !== 0) return;
     const target = e.target as HTMLElement | null;
     if (target?.closest("button, input, textarea, select, option, a")) return;
     e.currentTarget.setPointerCapture(e.pointerId);
+    const [startWorldNoteX, startWorldNoteY] = screenToWorld(
+      screenX,
+      screenY,
+      camera
+    );
     dragRef.current = {
       pointerId: e.pointerId,
       startX: e.clientX,
       startY: e.clientY,
-      noteX: note.x,
-      noteY: note.y,
+      noteX: startWorldNoteX,
+      noteY: startWorldNoteY,
     };
     setDragging(true);
   }
@@ -236,14 +289,9 @@ export default function NoteBox({
     }
   }
 
-  const sharedStyle = shared;
-  const minimized = note.minimized;
-
   const containerClass = sharedStyle
     ? "rounded-2xl border-2 border-solid border-[#7FA488] bg-[#FFFDF9] shadow-[0_8px_28px_rgba(65,95,72,0.12)]"
     : "rounded-2xl border-2 border-dashed border-[#E0A070] bg-[#FFF1E3] shadow-[0_8px_28px_rgba(140,80,35,0.12)]";
-
-  const [screenX, screenY] = worldToScreen(note.x, note.y, camera);
 
   return (
     <div
@@ -253,8 +301,9 @@ export default function NoteBox({
       style={{
         left: screenX,
         top: screenY,
-        width: minimized ? "auto" : note.w,
-        height: minimized ? "auto" : vaultOpen ? Math.max(note.h, 360) : note.h,
+        width: minimized ? "auto" : effectiveW,
+        maxWidth: "calc(100vw - 24px)",
+        height: minimized ? "auto" : effectiveH,
       }}
       onPointerDown={handleTitlePointerDown}
       onPointerMove={handleTitlePointerMove}
@@ -393,7 +442,7 @@ export default function NoteBox({
           >
             {note.savedToVault
               ? "Saved"
-              : vaultOpen
+              : savingToVault
                 ? "Saving..."
                 : "Save to Vault"}
           </button>

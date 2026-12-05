@@ -23,14 +23,42 @@ import type { RoomStudent } from "@/lib/note-types";
 const NOTE_W = 300;
 const NOTE_H = 260;
 
-/** Place the note near rect in world coordinates (24 world px to the right). */
-function notePositionForRect(rect: WorldRect): { x: number; y: number } {
-  return { x: rect.x + rect.w + 24, y: rect.y };
+/** Place the note near rect in world coordinates (prefer right, then left, then below). */
+function notePositionForRect(
+  rect: WorldRect,
+  viewportRect?: WorldRect,
+  zoom = 1
+): { x: number; y: number } {
+  const z = zoom > 0 ? zoom : 1;
+  const noteW = NOTE_W / z;
+  const gap = 24 / z;
+  const pad = 12 / z;
+
+  const rightX = rect.x + rect.w + gap;
+  if (!viewportRect) {
+    return { x: rightX, y: rect.y };
+  }
+
+  if (rightX + noteW <= viewportRect.x + viewportRect.w - pad) {
+    return { x: rightX, y: rect.y };
+  }
+
+  const leftX = rect.x - noteW - gap;
+  if (leftX >= viewportRect.x + pad) {
+    return { x: leftX, y: rect.y };
+  }
+
+  const belowX = Math.max(
+    viewportRect.x + pad,
+    Math.min(rect.x, viewportRect.x + viewportRect.w - noteW - pad)
+  );
+  return { x: belowX, y: rect.y + rect.h + 16 / z };
 }
 
 export default function RoomWorkspace({
   roomId,
   userId,
+  userName,
   isTutor,
   initialLocked,
   initialOps,
@@ -42,6 +70,7 @@ export default function RoomWorkspace({
 }: {
   roomId: string;
   userId: string;
+  userName?: string;
   isTutor: boolean;
   initialLocked: boolean;
   initialOps: BoardOp[];
@@ -57,12 +86,14 @@ export default function RoomWorkspace({
   const [selectedRect, setSelectedRect] = useState<WorldRect | null>(null);
   const [checking, setChecking] = useState(false);
   const [reviewError, setReviewError] = useState<string | null>(null);
+  const [reviewNotice, setReviewNotice] = useState<string | null>(null);
   const [shareError, setShareError] = useState<string | null>(null);
   const [vaultNotice, setVaultNotice] = useState<string | null>(null);
 
   // Stale-response guard: only the newest selection's response is applied.
   const requestSeqRef = useRef(0);
   const abortRef = useRef<AbortController | null>(null);
+  const reviewNoticeTimerRef = useRef<number | null>(null);
 
   // ---- Tutor note state (private + shared) ----
   // Seeded from initialSharedNotes so the tutor also sees previously shared
@@ -91,6 +122,11 @@ export default function RoomWorkspace({
   const [students, setStudents] = useState<RoomStudent[]>(
     initialStudents ?? []
   );
+  const studentsRef = useRef<RoomStudent[]>(students);
+  useEffect(() => {
+    studentsRef.current = students;
+  }, [students]);
+  const [onlineStudents, setOnlineStudents] = useState<RoomStudent[]>([]);
   const [savingToVaultIds, setSavingToVaultIds] = useState<Set<string>>(
     new Set()
   );
@@ -130,13 +166,26 @@ export default function RoomWorkspace({
   useEffect(() => {
     return () => {
       abortRef.current?.abort();
+      if (reviewNoticeTimerRef.current !== null) {
+        window.clearTimeout(reviewNoticeTimerRef.current);
+      }
     };
   }, []);
 
   // ---------- review flow (tutor only) ----------
 
   const handleReviewSelect = useCallback(
-    (rect: WorldRect | null, cropDataUrl?: string | null) => {
+    (
+      rect: WorldRect | null,
+      cropDataUrl?: string | null,
+      viewportWorldRect?: WorldRect,
+      zoom?: number
+    ) => {
+      if (reviewNoticeTimerRef.current !== null) {
+        window.clearTimeout(reviewNoticeTimerRef.current);
+        reviewNoticeTimerRef.current = null;
+      }
+
       // Selection dismissed (Escape / Dismiss button / new drag start):
       // abort any in-flight request and clear tutor-only state.
       if (!rect) {
@@ -146,10 +195,11 @@ export default function RoomWorkspace({
         setChecking(false);
         setSelectedRect(null);
         setReviewError(null);
+        setReviewNotice(null);
         return;
       }
 
-      // No usable crop (e.g. degenerate rect): keep the selection but skip AI.
+      // No usable crop (e.g. blank or erased region): keep selection and inform tutor.
       if (!cropDataUrl) {
         requestSeqRef.current++;
         abortRef.current?.abort();
@@ -157,6 +207,13 @@ export default function RoomWorkspace({
         setChecking(false);
         setSelectedRect(rect);
         setReviewError(null);
+        setReviewNotice(
+          "No handwriting in that box — drag around a written step to review."
+        );
+        reviewNoticeTimerRef.current = window.setTimeout(() => {
+          setReviewNotice(null);
+          reviewNoticeTimerRef.current = null;
+        }, 4000);
         return;
       }
 
@@ -171,6 +228,7 @@ export default function RoomWorkspace({
 
       setChecking(true);
       setReviewError(null);
+      setReviewNotice(null);
 
       // Extract raw base64 from the data URL (the API strips the prefix
       // server-side via toDataUrl, but keep the payload lean anyway).
@@ -205,7 +263,7 @@ export default function RoomWorkspace({
           if (seq !== requestSeqRef.current) return; // stale
           // PRIVACY: the result goes ONLY into tutor client state as a new
           // private note — never broadcast, never persisted.
-          const pos = notePositionForRect(rect);
+          const pos = notePositionForRect(rect, viewportWorldRect, zoom);
           const note: NoteItem = {
             id: crypto.randomUUID(),
             rect,
@@ -280,7 +338,6 @@ export default function RoomWorkspace({
       );
       channelActionsRef.current?.broadcastSharedNote(sharedNote);
     },
-    // eslint-disable-next-line react-hooks/exhaustive-deps
     [roomId, supabase, sharingIds]
   );
 
@@ -303,7 +360,7 @@ export default function RoomWorkspace({
         }
       }
     },
-    [roomId, supabase]
+    [supabase]
   );
 
   // ---------- Save to Vault (tutor only, Step 6) ----------
@@ -499,6 +556,25 @@ export default function RoomWorkspace({
     if (isTutor) void reloadStudents();
   }, [reloadSharedNotes, reloadStudents, isTutor]);
 
+  const handlePresenceStudentsChange = useCallback(
+    (present: RoomStudent[]) => {
+      setOnlineStudents(present);
+      if (!isTutor || present.length === 0) return;
+      const known = new Set(studentsRef.current.map((s) => s.studentId));
+      const additions = present.filter((s) => !known.has(s.studentId));
+      if (additions.length === 0) return;
+      setStudents((prev) => {
+        const prevKnown = new Set(prev.map((s) => s.studentId));
+        const nextAdditions = additions.filter(
+          (s) => !prevKnown.has(s.studentId)
+        );
+        return nextAdditions.length > 0 ? [...nextAdditions, ...prev] : prev;
+      });
+      void reloadStudents();
+    },
+    [isTutor, reloadStudents]
+  );
+
   // ---------- render ----------
 
   const studentNoteItems: NoteItem[] = sharedNotes.map((sn) => {
@@ -528,15 +604,23 @@ export default function RoomWorkspace({
       <Board
         roomId={roomId}
         userId={userId}
+        userName={userName}
         isTutor={isTutor}
         initialLocked={initialLocked}
         initialOps={initialOps}
         roomSubject={roomSubject}
         roomForm={roomForm}
         roomChapter={roomChapter}
-        studentCount={students.length}
+        studentCount={Math.max(students.length, onlineStudents.length)}
+        onlineStudentCount={onlineStudents.length}
+        onPresenceStudentsChange={handlePresenceStudentsChange}
         statusBanners={
           <>
+            {reviewNotice && (
+              <div className="pointer-events-auto rounded-xl border border-[#EBD6BE] bg-[#FDF2E6] px-3.5 py-2 text-xs font-semibold text-[#9A6338] shadow-sm">
+                {reviewNotice}
+              </div>
+            )}
             {reviewError && (
               <div className="pointer-events-auto rounded-xl border border-[#E08A7A] bg-[#FDECE8] px-3.5 py-2 text-xs font-medium text-[#A63320] shadow-sm">
                 {reviewError}

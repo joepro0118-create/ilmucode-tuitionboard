@@ -40,10 +40,14 @@ export default function CopyLinkButton({
 
   return (
     <div className="mb-4 flex items-center gap-2">
-      <button type="button" onClick={handleCopy} className="border bg-black p-2 text-white">
+      <button
+        type="button"
+        onClick={handleCopy}
+        className="btn btn-secondary px-3.5 py-2 text-xs"
+      >
         {label}
       </button>
-      {copied && <span className="text-sm">Copied!</span>}
+      {copied && <span className="text-sm font-medium text-[#2F6842]">Copied!</span>}
     </div>
   );
 }

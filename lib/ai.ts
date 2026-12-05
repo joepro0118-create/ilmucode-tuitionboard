@@ -18,6 +18,8 @@ export interface ReviewInput {
   subject: string;
   form: number | string;
   chapter: string;
+  /** Optional caller abort signal (e.g. client cancelled or re-dragged). */
+  signal?: AbortSignal;
 }
 
 export interface ReviewResult {
@@ -46,6 +48,7 @@ const VALID_MISTAKE_TYPES = new Set<MistakeType>([
 const OCR_SYSTEM_PROMPT = `You are a literal handwriting OCR transcriber.
 Transcribe ONLY the exact characters, words, numbers, symbols, or equations visibly written in the image.
 Format as numbered lines (1., 2., ...). Use plain text for formulae (e.g. H2O) and -> for arrows.
+If the image contains a drawn diagram, chemical structure, graph, or fraction layout, transcribe all visible labels, bonds, arrows, axes, and spatial connections literally (e.g. [diagram: ...]) without guessing missing labels.
 If the image is blank or contains no readable handwriting, reply with exactly: [blank]
 If a word, symbol, or line is illegible or just scribbles, write [unclear] for that part.
 NEVER guess, invent, or complete equations or text that are not visibly written in the image.
@@ -135,7 +138,15 @@ function clampTwoLines(text: string): string {
     .split(/\r?\n/)
     .map((l) => l.trim())
     .filter(Boolean);
-  return lines.slice(0, 2).join("\n");
+  if (lines.length === 0) return "";
+  const joined =
+    lines.length <= 2
+      ? lines.join("\n")
+      : `${lines[0]}\n${lines.slice(1).join(" ")}`;
+  if (joined.length <= 280) return joined;
+  const cut = joined.slice(0, 277);
+  const lastSpace = cut.lastIndexOf(" ");
+  return `${(lastSpace > 180 ? cut.slice(0, lastSpace) : cut).trimEnd()}...`;
 }
 
 function fallbackNotSure(
@@ -256,8 +267,17 @@ function getIlmuConfig(): { baseUrl: string; apiKey: string } {
   return { baseUrl, apiKey };
 }
 
-async function callIlmuChat(payload: Record<string, unknown>): Promise<string> {
+const UPSTREAM_TIMEOUT_MS = 15_000;
+
+async function callIlmuChat(
+  payload: Record<string, unknown>,
+  callerSignal?: AbortSignal
+): Promise<string> {
   const { baseUrl, apiKey } = getIlmuConfig();
+  const timeoutSignal = AbortSignal.timeout(UPSTREAM_TIMEOUT_MS);
+  const signal = callerSignal
+    ? AbortSignal.any([callerSignal, timeoutSignal])
+    : timeoutSignal;
 
   const response = await fetch(`${baseUrl}/chat/completions`, {
     method: "POST",
@@ -266,6 +286,7 @@ async function callIlmuChat(payload: Record<string, unknown>): Promise<string> {
       Authorization: `Bearer ${apiKey}`,
     },
     body: JSON.stringify(payload),
+    signal,
   });
 
   const rawText = await response.text();
@@ -290,24 +311,27 @@ async function callIlmuChat(payload: Record<string, unknown>): Promise<string> {
  */
 async function transcribeImage(input: ReviewInput): Promise<string> {
   const dataUrl = toDataUrl(input.image, input.mimeType ?? "image/png");
-  const raw = await callIlmuChat({
-    model: "ilmu-vision-v1.3",
-    temperature: 0,
-    max_tokens: 300,
-    messages: [
-      { role: "system", content: OCR_SYSTEM_PROMPT },
-      {
-        role: "user",
-        content: [
-          {
-            type: "text",
-            text: "Transcribe literally what is written in this image.",
-          },
-          { type: "image_url", image_url: { url: dataUrl } },
-        ],
-      },
-    ],
-  });
+  const raw = await callIlmuChat(
+    {
+      model: "ilmu-vision-v1.3",
+      temperature: 0,
+      max_tokens: 300,
+      messages: [
+        { role: "system", content: OCR_SYSTEM_PROMPT },
+        {
+          role: "user",
+          content: [
+            {
+              type: "text",
+              text: "Transcribe literally what is written in this image.",
+            },
+            { type: "image_url", image_url: { url: dataUrl } },
+          ],
+        },
+      ],
+    },
+    input.signal
+  );
   return stripCodeFences(raw).trim();
 }
 
@@ -328,15 +352,18 @@ async function checkTranscription(
     "Check the working above. Return JSON only.",
   ].join("\n");
 
-  return callIlmuChat({
-    model: "ilmu-glm-5.3-flash",
-    temperature: 0,
-    max_tokens: 600,
-    messages: [
-      { role: "system", content: buildCheckerSystemPrompt(input.subject) },
-      { role: "user", content: userText },
-    ],
-  });
+  return callIlmuChat(
+    {
+      model: "ilmu-glm-5.3-flash",
+      temperature: 0,
+      max_tokens: 600,
+      messages: [
+        { role: "system", content: buildCheckerSystemPrompt(input.subject) },
+        { role: "user", content: userText },
+      ],
+    },
+    input.signal
+  );
 }
 
 /**
@@ -390,6 +417,12 @@ export async function reviewHandwriting(
     return parseAndValidateReview(rawCheck, ocrTranscription);
   } catch (err) {
     const elapsedMs = Math.round(performance.now() - start);
+    if (input.signal?.aborted) {
+      console.info(
+        `[lib/ai] reviewHandwriting aborted by client after ${elapsedMs} ms`
+      );
+      return fallbackNotSure("Review cancelled.");
+    }
     console.error(
       `[lib/ai] reviewHandwriting failed after ${elapsedMs} ms:`,
       err

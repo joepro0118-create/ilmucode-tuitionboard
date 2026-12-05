@@ -21,22 +21,72 @@ import {
   MIN_ZOOM,
   PEN_COLORS,
   PEN_WIDTHS,
+  TEXT_SIZES,
   applyOps,
-  isBoardOp,
   isStroke,
   screenToWorld,
   worldToScreen,
 } from "@/lib/board-types";
+import { fetchAllBoardOps } from "@/lib/board-ops-db";
 import type { BoardOp, Camera, Stroke, WorldRect } from "@/lib/board-types";
 import { isSharedNote } from "@/lib/note-types";
-import type { SharedNote } from "@/lib/note-types";
+import type { RoomStudent, SharedNote } from "@/lib/note-types";
 
-type Tool = "pen" | "eraser" | "move" | "select";
+type Tool = "pen" | "eraser" | "text" | "move" | "select";
+
+type HistoryEntry =
+  | { kind: "add"; stroke: Stroke }
+  | { kind: "move"; before: Stroke[]; after: Stroke[] };
+
+interface ActiveTextEditor {
+  id: string | null;
+  x: number;
+  y: number;
+  value: string;
+  color: string;
+  fontSize: number;
+  originalStroke?: Stroke;
+}
+
+const TEXT_FONT_FAMILY = "Nunito, system-ui, -apple-system, sans-serif";
+let textMeasureCtx: CanvasRenderingContext2D | null = null;
+
+function measureTextBlock(
+  text: string,
+  fontSize: number
+): { width: number; height: number; lines: string[]; lineHeight: number } {
+  const lines = text.split("\n");
+  const lineHeight = Math.round(fontSize * 1.35);
+  if (!textMeasureCtx && typeof document !== "undefined") {
+    textMeasureCtx = document.createElement("canvas").getContext("2d");
+  }
+  let maxW = 0;
+  if (textMeasureCtx) {
+    textMeasureCtx.font = `600 ${fontSize}px ${TEXT_FONT_FAMILY}`;
+    for (const line of lines) {
+      const w = textMeasureCtx.measureText(line).width;
+      if (w > maxW) maxW = w;
+    }
+  } else {
+    for (const line of lines) {
+      const w = line.length * fontSize * 0.58;
+      if (w > maxW) maxW = w;
+    }
+  }
+  return {
+    width: Math.max(fontSize, maxW),
+    height: Math.max(lineHeight, lines.length * lineHeight),
+    lines,
+    lineHeight,
+  };
+}
 
 const PROGRESS_THROTTLE_MS = 40;
 const ERASER_COLOR = "#ffffff"; // white on offscreen PNG crops
 const MIN_SELECTION_SCREEN_PX = 12; // ignore tiny accidental clicks
 const CROP_MAX_SIDE = 1024; // longest side of exported PNG crop
+const CROP_MARGIN_PX = 20; // white padding around the crop for edge characters
+const STROKE_CAP_WORLD_PAD = 4; // world-space pad so thick edge caps aren't clipped
 
 function clampZoom(z: number): number {
   return Math.min(MAX_ZOOM, Math.max(MIN_ZOOM, z));
@@ -58,6 +108,19 @@ interface Bounds {
 
 function getStrokeBounds(stroke: Stroke): Bounds | null {
   if (stroke.points.length === 0) return null;
+  if (stroke.tool === "text") {
+    if (!stroke.text) return null;
+    const [x, y] = stroke.points[0];
+    const fontSize = Math.max(10, stroke.width || TEXT_SIZES.small);
+    const { width, height } = measureTextBlock(stroke.text, fontSize);
+    const pad = 4;
+    return {
+      minX: x - pad,
+      minY: y - pad,
+      maxX: x + width + pad,
+      maxY: y + height + pad,
+    };
+  }
   let minX = Infinity;
   let minY = Infinity;
   let maxX = -Infinity;
@@ -92,6 +155,21 @@ function drawStrokeWorld(
   isOffscreenWhite = false
 ) {
   if (stroke.points.length === 0) return;
+  if (stroke.tool === "text") {
+    if (!stroke.text) return;
+    const [x, y] = stroke.points[0];
+    const fontSize = Math.max(10, stroke.width || TEXT_SIZES.small);
+    const { lines, lineHeight } = measureTextBlock(stroke.text, fontSize);
+    ctx.save();
+    ctx.fillStyle = stroke.color;
+    ctx.font = `600 ${fontSize}px ${TEXT_FONT_FAMILY}`;
+    ctx.textBaseline = "top";
+    for (let i = 0; i < lines.length; i++) {
+      ctx.fillText(lines[i], x, y + i * lineHeight);
+    }
+    ctx.restore();
+    return;
+  }
   const isTransparentErase = stroke.tool === "eraser" && !isOffscreenWhite;
   ctx.save();
   if (isTransparentErase) {
@@ -116,9 +194,17 @@ function drawStrokeWorld(
   ctx.beginPath();
   const [x0, y0] = stroke.points[0];
   ctx.moveTo(x0, y0);
-  for (let i = 1; i < stroke.points.length; i++) {
-    const [x, y] = stroke.points[i];
-    ctx.lineTo(x, y);
+  if (stroke.points.length === 2) {
+    const [x1, y1] = stroke.points[1];
+    ctx.lineTo(x1, y1);
+  } else {
+    for (let i = 1; i < stroke.points.length - 1; i++) {
+      const [cx, cy] = stroke.points[i];
+      const [nx, ny] = stroke.points[i + 1];
+      ctx.quadraticCurveTo(cx, cy, (cx + nx) / 2, (cy + ny) / 2);
+    }
+    const [lx, ly] = stroke.points[stroke.points.length - 1];
+    ctx.lineTo(lx, ly);
   }
   ctx.stroke();
   ctx.restore();
@@ -205,6 +291,9 @@ function strokeNearPoint(stroke: Stroke, px: number, py: number, tol: number): b
   if (px < b.minX - tol || px > b.maxX + tol || py < b.minY - tol || py > b.maxY + tol) {
     return false;
   }
+  if (stroke.tool === "text") {
+    return true;
+  }
   const hitR = tol + stroke.width / 2;
   const hitR2 = hitR * hitR;
   for (const [sx, sy] of stroke.points) {
@@ -236,7 +325,8 @@ function computeStrokesUnionRect(strokes: Stroke[], ids: Set<string>): WorldRect
 /**
  * Render ONLY the white background + finalized strokes (no dashed selection
  * rectangle, no remote drafts) onto an offscreen canvas, cropped to the world
- * `rect`, scaled so the longest side is at most 1024px.
+ * `rect` with padding, scaled so the longest side is at most 1024px.
+ * Returns null when the selection has no visible non-white ink pixels.
  */
 function cropSelectionToDataUrl(
   strokes: Stroke[],
@@ -244,27 +334,36 @@ function cropSelectionToDataUrl(
 ): string | null {
   if (rect.w < 1 || rect.h < 1) return null;
 
-  const cropBounds: Bounds = {
-    minX: rect.x,
-    minY: rect.y,
-    maxX: rect.x + rect.w,
-    maxY: rect.y + rect.h,
+  const padRect: WorldRect = {
+    x: rect.x - STROKE_CAP_WORLD_PAD,
+    y: rect.y - STROKE_CAP_WORLD_PAD,
+    w: rect.w + STROKE_CAP_WORLD_PAD * 2,
+    h: rect.h + STROKE_CAP_WORLD_PAD * 2,
+  };
+  const padBounds: Bounds = {
+    minX: padRect.x,
+    minY: padRect.y,
+    maxX: padRect.x + padRect.w,
+    maxY: padRect.y + padRect.h,
   };
   let hasVisibleInk = false;
   for (const s of strokes) {
     if (s.tool === "eraser") continue;
     const b = getStrokeBounds(s);
-    if (b && boundsIntersect(b, cropBounds)) {
+    if (b && boundsIntersect(b, padBounds)) {
       hasVisibleInk = true;
       break;
     }
   }
   if (!hasVisibleInk) return null;
 
-  const maxSide = Math.max(rect.w, rect.h);
-  const scale = Math.min(2, CROP_MAX_SIDE / maxSide);
-  const outW = Math.max(1, Math.min(CROP_MAX_SIDE, Math.round(rect.w * scale)));
-  const outH = Math.max(1, Math.min(CROP_MAX_SIDE, Math.round(rect.h * scale)));
+  const maxInnerSide = CROP_MAX_SIDE - CROP_MARGIN_PX * 2;
+  const maxWorldSide = Math.max(padRect.w, padRect.h);
+  const scale = Math.min(2, maxInnerSide / maxWorldSide);
+  const innerW = Math.max(1, Math.min(maxInnerSide, Math.round(padRect.w * scale)));
+  const innerH = Math.max(1, Math.min(maxInnerSide, Math.round(padRect.h * scale)));
+  const outW = innerW + CROP_MARGIN_PX * 2;
+  const outH = innerH + CROP_MARGIN_PX * 2;
 
   const off = document.createElement("canvas");
   off.width = outW;
@@ -276,17 +375,41 @@ function cropSelectionToDataUrl(
   ctx.fillStyle = "#ffffff";
   ctx.fillRect(0, 0, outW, outH);
 
-  const sx = outW / rect.w;
-  const sy = outH / rect.h;
-  ctx.setTransform(sx, 0, 0, sy, -rect.x * sx, -rect.y * sy);
+  ctx.save();
+  ctx.beginPath();
+  ctx.rect(CROP_MARGIN_PX, CROP_MARGIN_PX, innerW, innerH);
+  ctx.clip();
+
+  const sx = innerW / padRect.w;
+  const sy = innerH / padRect.h;
+  ctx.setTransform(
+    sx,
+    0,
+    0,
+    sy,
+    CROP_MARGIN_PX - padRect.x * sx,
+    CROP_MARGIN_PX - padRect.y * sy
+  );
 
   for (const s of strokes) {
     const b = getStrokeBounds(s);
-    if (b && boundsIntersect(b, cropBounds)) {
+    if (b && boundsIntersect(b, padBounds)) {
       drawStrokeWorld(ctx, s, true);
     }
   }
+  ctx.restore();
   ctx.setTransform(1, 0, 0, 1, 0, 0);
+
+  // Verify actual non-white pixels exist (catches fully erased areas or empty corners).
+  const img = ctx.getImageData(CROP_MARGIN_PX, CROP_MARGIN_PX, innerW, innerH).data;
+  let inkPixels = 0;
+  for (let i = 0; i < img.length; i += 4) {
+    if (img[i] < 250 || img[i + 1] < 250 || img[i + 2] < 250) {
+      inkPixels++;
+      if (inkPixels >= 12) break;
+    }
+  }
+  if (inkPixels < 12) return null;
 
   return off.toDataURL("image/png");
 }
@@ -294,6 +417,7 @@ function cropSelectionToDataUrl(
 export default function Board({
   roomId,
   userId,
+  userName,
   isTutor,
   initialLocked,
   initialOps,
@@ -301,6 +425,8 @@ export default function Board({
   roomForm,
   roomChapter,
   studentCount = 0,
+  onlineStudentCount,
+  onPresenceStudentsChange,
   statusBanners,
   onReviewSelect,
   checkingRect,
@@ -312,6 +438,7 @@ export default function Board({
 }: {
   roomId: string;
   userId: string;
+  userName?: string;
   isTutor: boolean;
   initialLocked: boolean;
   initialOps: BoardOp[];
@@ -319,10 +446,14 @@ export default function Board({
   roomForm?: number;
   roomChapter?: string;
   studentCount?: number;
+  onlineStudentCount?: number;
+  onPresenceStudentsChange?: (students: RoomStudent[]) => void;
   statusBanners?: React.ReactNode;
   onReviewSelect?: (
     rect: WorldRect | null,
-    cropDataUrl?: string | null
+    cropDataUrl?: string | null,
+    viewportWorldRect?: WorldRect,
+    zoom?: number
   ) => void;
   /** World rect currently being AI-checked; shows a non-blocking "Checking..." badge. */
   checkingRect?: WorldRect | null;
@@ -354,7 +485,12 @@ export default function Board({
 
   // Drawing data lives in refs (not state) so drawing never triggers re-renders.
   const strokesRef = useRef<Stroke[]>(applyOps(initialOps));
-  const redoStackRef = useRef<Stroke[]>([]);
+  const undoStackRef = useRef<HistoryEntry[]>(
+    strokesRef.current
+      .filter((s) => s.authorId === userId)
+      .map((stroke) => ({ kind: "add" as const, stroke }))
+  );
+  const redoStackRef = useRef<HistoryEntry[]>([]);
   const remoteDraftsRef = useRef<Map<string, Stroke>>(new Map());
   const currentStrokeRef = useRef<Stroke | null>(null);
   const dragStartRef = useRef<[number, number] | null>(null);
@@ -404,6 +540,10 @@ export default function Board({
   const [tool, setTool] = useState<Tool>("pen");
   const [penColor, setPenColor] = useState<string>(PEN_COLORS[0]);
   const [penWidth, setPenWidth] = useState<number>(PEN_WIDTHS.thin);
+  const [textSize, setTextSize] = useState<number>(TEXT_SIZES.small);
+  const [textEditor, setTextEditor] = useState<ActiveTextEditor | null>(null);
+  const editingTextIdRef = useRef<string | null>(null);
+  const textAreaRef = useRef<HTMLTextAreaElement | null>(null);
   const [locked, setLocked] = useState<boolean>(initialLocked);
   const [selection, setSelection] = useState<WorldRect | null>(null);
   const [persistError, setPersistError] = useState<string | null>(null);
@@ -411,13 +551,18 @@ export default function Board({
   const [isPanning, setIsPanning] = useState<boolean>(false);
   const [isMovingStrokes, setIsMovingStrokes] = useState<boolean>(false);
   const [hoveringMoveBox, setHoveringMoveBox] = useState<boolean>(false);
+  const [confirmingClear, setConfirmingClear] = useState<boolean>(false);
   const [canUndo, setCanUndo] = useState<boolean>(() =>
+    undoStackRef.current.length > 0 ||
     strokesRef.current.some((s) => s.authorId === userId)
   );
   const [canRedo, setCanRedo] = useState<boolean>(false);
 
   const syncUndoRedoState = useCallback(() => {
-    setCanUndo(strokesRef.current.some((s) => s.authorId === userId));
+    setCanUndo(
+      undoStackRef.current.length > 0 ||
+        strokesRef.current.some((s) => s.authorId === userId)
+    );
     setCanRedo(redoStackRef.current.length > 0);
   }, [userId]);
 
@@ -474,6 +619,9 @@ export default function Board({
     };
 
     for (const s of strokesRef.current) {
+      if (editingTextIdRef.current && s.id === editingTextIdRef.current) {
+        continue;
+      }
       const b = getStrokeBounds(s);
       if (b && boundsIntersect(b, viewBounds)) {
         drawStrokeWorld(ctx, s);
@@ -601,8 +749,14 @@ export default function Board({
   // banner — never fail silently).
   const persistOp = useCallback(
     async (op: BoardOp) => {
-      if (op.type === "stroke") {
-        pendingStrokeIdsRef.current.add(op.stroke.id);
+      const trackedIds =
+        op.type === "stroke"
+          ? [op.stroke.id]
+          : op.type === "strokes"
+            ? op.strokes.map((s) => s.id)
+            : [];
+      for (const id of trackedIds) {
+        pendingStrokeIdsRef.current.add(id);
       }
       try {
         for (let attempt = 1; attempt <= 2; attempt++) {
@@ -618,8 +772,8 @@ export default function Board({
         showPersistError();
         return false;
       } finally {
-        if (op.type === "stroke") {
-          pendingStrokeIdsRef.current.delete(op.stroke.id);
+        for (const id of trackedIds) {
+          pendingStrokeIdsRef.current.delete(id);
         }
       }
     },
@@ -636,16 +790,11 @@ export default function Board({
   const reloadBoard = useCallback(async () => {
     // Notify the parent so it also reloads shared_notes on reconnect.
     onChannelReconnectRef.current?.();
-    const { data: rows, error } = await supabase
-      .from("board_strokes")
-      .select("data")
-      .eq("room_id", roomId)
-      .order("created_at", { ascending: true });
+    const { ops, error } = await fetchAllBoardOps(supabase, roomId);
     if (error) {
       console.error("Board: failed to reload strokes", error);
       return;
     }
-    const ops = (rows ?? []).map((row) => row.data).filter(isBoardOp);
     const reloaded = applyOps(ops);
     // Race guard: preserve any genuinely in-flight local strokes (new, redone, or moved)
     // that haven't finished persisting yet (so a tutor Clear while away clears).
@@ -680,18 +829,48 @@ export default function Board({
 
   const onSharedNoteRef = useRef(onSharedNote);
   const onSharedNoteDeleteRef = useRef(onSharedNoteDelete);
+  const onPresenceStudentsRef = useRef(onPresenceStudentsChange);
   useEffect(() => {
     onSharedNoteRef.current = onSharedNote;
     onSharedNoteDeleteRef.current = onSharedNoteDelete;
-  }, [onSharedNote, onSharedNoteDelete]);
+    onPresenceStudentsRef.current = onPresenceStudentsChange;
+  }, [onSharedNote, onSharedNoteDelete, onPresenceStudentsChange]);
 
   useEffect(() => {
     const channel = supabase.channel(`room:${roomId}`, {
-      config: { broadcast: { self: false } },
+      config: {
+        broadcast: { self: false },
+        presence: { key: userId },
+      },
     });
     channelRef.current = channel;
 
     channel
+      .on("presence", { event: "sync" }, () => {
+        const state = channel.presenceState();
+        const seen = new Map<string, RoomStudent>();
+        for (const entries of Object.values(state)) {
+          if (!Array.isArray(entries)) continue;
+          for (const raw of entries) {
+            if (!raw || typeof raw !== "object") continue;
+            const entry = raw as Record<string, unknown>;
+            if (entry.role !== "student" || typeof entry.userId !== "string") {
+              continue;
+            }
+            if (!seen.has(entry.userId)) {
+              const displayName =
+                typeof entry.name === "string" && entry.name.trim().length > 0
+                  ? entry.name.trim()
+                  : "Student";
+              seen.set(entry.userId, {
+                studentId: entry.userId,
+                name: displayName,
+              });
+            }
+          }
+        }
+        onPresenceStudentsRef.current?.([...seen.values()]);
+      })
       .on("broadcast", { event: "stroke_progress" }, (msg) => {
         const stroke = msg.payload?.stroke;
         if (!isStroke(stroke)) return;
@@ -737,6 +916,7 @@ export default function Board({
       })
       .on("broadcast", { event: "clear" }, () => {
         strokesRef.current = [];
+        undoStackRef.current = [];
         redoStackRef.current = [];
         remoteDraftsRef.current.clear();
         syncUndoRedoState();
@@ -761,6 +941,11 @@ export default function Board({
       })
       .subscribe((status) => {
         if (status === "SUBSCRIBED") {
+          void channel.track({
+            userId,
+            name: userName || (isTutor ? "Tutor" : "Student"),
+            role: isTutor ? "tutor" : "student",
+          });
           if (subscribedOnceRef.current) {
             void reloadBoard();
           } else {
@@ -841,12 +1026,22 @@ export default function Board({
     const rect = dragRectRef.current;
     dragStartRef.current = null;
     dragRectRef.current = null;
-    const minWorld = MIN_SELECTION_SCREEN_PX / cameraRef.current.zoom;
+    const cam = cameraRef.current;
+    const minWorld = MIN_SELECTION_SCREEN_PX / cam.zoom;
     if (rect && Math.max(rect.w, rect.h) >= minWorld) {
       selectionRef.current = rect;
       setSelection(rect);
       const cropDataUrl = cropSelectionToDataUrl(strokesRef.current, rect);
-      onReviewSelect?.(rect, cropDataUrl);
+      const canvas = canvasRef.current;
+      const wCss = canvas?.clientWidth ?? window.innerWidth;
+      const hCss = canvas?.clientHeight ?? window.innerHeight;
+      const viewportWorldRect: WorldRect = {
+        x: cam.x,
+        y: cam.y,
+        w: wCss / cam.zoom,
+        h: hCss / cam.zoom,
+      };
+      onReviewSelect?.(rect, cropDataUrl, viewportWorldRect, cam.zoom);
     }
     scheduleDraw();
   }
@@ -855,6 +1050,7 @@ export default function Board({
     currentStrokeRef.current = null;
     if (strokesRef.current.some((s) => s.id === stroke.id)) return;
     strokesRef.current = [...strokesRef.current, stroke];
+    undoStackRef.current.push({ kind: "add", stroke });
     redoStackRef.current = [];
     syncUndoRedoState();
     scheduleDraw();
@@ -877,7 +1073,99 @@ export default function Board({
     scheduleDraw();
   }, [scheduleDraw]);
 
+  const cancelTextEditor = useCallback(() => {
+    editingTextIdRef.current = null;
+    setTextEditor(null);
+    scheduleDraw();
+  }, [scheduleDraw]);
+
+  const commitTextEditor = useCallback(
+    (editor: ActiveTextEditor | null) => {
+      if (!editor) return;
+      editingTextIdRef.current = null;
+      setTextEditor(null);
+      const trimmed = editor.value.replace(/\s+$/, "");
+      if (!trimmed.trim()) {
+        if (editor.originalStroke) {
+          const targetId = editor.originalStroke.id;
+          strokesRef.current = strokesRef.current.filter(
+            (s) => s.id !== targetId
+          );
+          undoStackRef.current.push({
+            kind: "add",
+            stroke: editor.originalStroke,
+          });
+          redoStackRef.current = [];
+          syncUndoRedoState();
+          scheduleDraw();
+          channelRef.current?.send({
+            type: "broadcast",
+            event: "undo",
+            payload: { strokeId: targetId },
+          });
+          void persistOp({ v: 2, type: "undo", strokeId: targetId });
+        } else {
+          scheduleDraw();
+        }
+        return;
+      }
+
+      const stroke: Stroke = {
+        id: editor.id ?? newId(),
+        authorId: editor.originalStroke?.authorId ?? userId,
+        tool: "text",
+        color: editor.color,
+        width: editor.fontSize,
+        points: [[editor.x, editor.y]],
+        text: trimmed,
+      };
+
+      if (editor.originalStroke) {
+        strokesRef.current = strokesRef.current.map((s) =>
+          s.id === stroke.id ? stroke : s
+        );
+        undoStackRef.current.push({
+          kind: "move",
+          before: [editor.originalStroke],
+          after: [stroke],
+        });
+        redoStackRef.current = [];
+        syncUndoRedoState();
+        scheduleDraw();
+        channelRef.current?.send({
+          type: "broadcast",
+          event: "stroke_end",
+          payload: { stroke },
+        });
+        void persistOp({ v: 2, type: "stroke", stroke });
+      } else {
+        finishStroke(stroke);
+      }
+    },
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+    [userId, syncUndoRedoState, scheduleDraw, persistOp]
+  );
+
+  const textEditorKey = textEditor
+    ? `${textEditor.id ?? "new"}:${textEditor.x}:${textEditor.y}`
+    : null;
+
+  useEffect(() => {
+    if (!textEditorKey) return;
+    const id = window.requestAnimationFrame(() => {
+      const el = textAreaRef.current;
+      if (!el) return;
+      el.focus();
+      const len = el.value.length;
+      el.setSelectionRange(len, len);
+    });
+    return () => window.cancelAnimationFrame(id);
+  }, [textEditorKey]);
+
   function selectTool(next: Tool) {
+    if (textEditor) {
+      commitTextEditor(textEditor);
+    }
     if (next !== "move") {
       clearMoveSelection();
     }
@@ -947,6 +1235,12 @@ export default function Board({
 
     if (e.button !== 0) return;
 
+    // If a text editor is open, clicking the canvas commits it first.
+    if (textEditor) {
+      commitTextEditor(textEditor);
+      return;
+    }
+
     const worldPos = screenToWorld(sx, sy, cameraRef.current);
 
     if (isTutor && tool === "select") {
@@ -962,8 +1256,40 @@ export default function Board({
       return;
     }
 
-    // Locked board: only the tutor can draw or move strokes.
+    // Locked board: only the tutor can draw, type, or move strokes.
     if (locked && !isTutor) return;
+
+    if (tool === "text") {
+      const tol = 8 / cameraRef.current.zoom;
+      for (let i = strokesRef.current.length - 1; i >= 0; i--) {
+        const s = strokesRef.current[i];
+        if (s.tool !== "text" || !s.text) continue;
+        if (strokeNearPoint(s, worldPos[0], worldPos[1], tol)) {
+          editingTextIdRef.current = s.id;
+          setTextEditor({
+            id: s.id,
+            x: s.points[0][0],
+            y: s.points[0][1],
+            value: s.text,
+            color: s.color,
+            fontSize: s.width || TEXT_SIZES.small,
+            originalStroke: { ...s, points: s.points.map(([px, py]) => [px, py]) },
+          });
+          scheduleDraw();
+          return;
+        }
+      }
+      editingTextIdRef.current = null;
+      setTextEditor({
+        id: null,
+        x: worldPos[0],
+        y: worldPos[1],
+        value: "",
+        color: penColor,
+        fontSize: textSize,
+      });
+      return;
+    }
 
     if (tool === "move") {
       canvas.setPointerCapture(e.pointerId);
@@ -1124,16 +1450,36 @@ export default function Board({
       }
       return;
     }
-    const last = stroke.points[stroke.points.length - 1];
+
+    const canvas = canvasRef.current;
+    const rect = canvas?.getBoundingClientRect();
+    const rawEvents =
+      typeof e.nativeEvent.getCoalescedEvents === "function"
+        ? e.nativeEvent.getCoalescedEvents()
+        : [];
+    const samples = rawEvents.length > 0 ? rawEvents : [e.nativeEvent];
     // Drop sub-pixel jitter (~1.5 screen px) so stroke payloads stay small.
     const minWorldDelta = 1.5 / cameraRef.current.zoom;
-    if (
-      Math.abs(worldPos[0] - last[0]) < minWorldDelta &&
-      Math.abs(worldPos[1] - last[1]) < minWorldDelta
-    ) {
-      return;
+    let added = false;
+    for (const sample of samples) {
+      const samplePos = rect
+        ? screenToWorld(
+            sample.clientX - rect.left,
+            sample.clientY - rect.top,
+            cameraRef.current
+          )
+        : worldPos;
+      const last = stroke.points[stroke.points.length - 1];
+      if (
+        Math.abs(samplePos[0] - last[0]) < minWorldDelta &&
+        Math.abs(samplePos[1] - last[1]) < minWorldDelta
+      ) {
+        continue;
+      }
+      stroke.points.push(samplePos);
+      added = true;
     }
-    stroke.points.push(worldPos);
+    if (!added) return;
     scheduleDraw();
     maybeBroadcastProgress(stroke);
   }
@@ -1169,14 +1515,24 @@ export default function Board({
           drag.origStrokes.has(s.id)
         );
         if (movedStrokes.length > 0) {
+          const before = movedStrokes
+            .map((ms) => drag.origStrokes.get(ms.id))
+            .filter((s): s is Stroke => Boolean(s));
+          if (before.length === movedStrokes.length) {
+            undoStackRef.current.push({
+              kind: "move",
+              before,
+              after: movedStrokes,
+            });
+            redoStackRef.current = [];
+            syncUndoRedoState();
+          }
           channelRef.current?.send({
             type: "broadcast",
             event: "strokes_move",
             payload: { strokes: movedStrokes },
           });
-          for (const s of movedStrokes) {
-            void persistOp({ v: 2, type: "stroke", stroke: s });
-          }
+          void persistOp({ v: 2, type: "strokes", strokes: movedStrokes });
         }
       }
       scheduleDraw();
@@ -1203,7 +1559,8 @@ export default function Board({
           }
         }
       } else {
-        // Marquee select: pick all strokes intersecting the dragged rectangle.
+        // Marquee select: pick all pen strokes intersecting the dragged rectangle,
+        // plus any intersecting eraser touch-ups when at least one pen stroke is picked.
         const mqBounds: Bounds = {
           minX: rect.x,
           minY: rect.y,
@@ -1215,6 +1572,15 @@ export default function Board({
           const b = getStrokeBounds(s);
           if (b && boundsIntersect(b, mqBounds)) {
             picked.add(s.id);
+          }
+        }
+        if (picked.size > 0) {
+          for (const s of strokesRef.current) {
+            if (s.tool !== "eraser") continue;
+            const b = getStrokeBounds(s);
+            if (b && boundsIntersect(b, mqBounds)) {
+              picked.add(s.id);
+            }
           }
         }
       }
@@ -1272,38 +1638,105 @@ export default function Board({
 
   const handleUndo = useCallback(async () => {
     if (locked && !isTutor) return;
-    for (let i = strokesRef.current.length - 1; i >= 0; i--) {
-      const stroke = strokesRef.current[i];
-      if (stroke.authorId !== userId) continue;
-      strokesRef.current = strokesRef.current.filter((s) => s.id !== stroke.id);
-      redoStackRef.current.push(stroke);
+    let entry = undoStackRef.current.pop();
+    if (!entry) {
+      for (let i = strokesRef.current.length - 1; i >= 0; i--) {
+        const stroke = strokesRef.current[i];
+        if (stroke.authorId === userId) {
+          entry = { kind: "add", stroke };
+          break;
+        }
+      }
+    }
+    if (!entry) return;
+
+    if (entry.kind === "add") {
+      const targetId = entry.stroke.id;
+      if (!strokesRef.current.some((s) => s.id === targetId)) {
+        syncUndoRedoState();
+        return;
+      }
+      strokesRef.current = strokesRef.current.filter((s) => s.id !== targetId);
+      if (selectedStrokeIdsRef.current.has(targetId)) {
+        selectedStrokeIdsRef.current.delete(targetId);
+        moveBoundsRef.current = computeStrokesUnionRect(
+          strokesRef.current,
+          selectedStrokeIdsRef.current
+        );
+      }
+      redoStackRef.current.push(entry);
       syncUndoRedoState();
       scheduleDraw();
       channelRef.current?.send({
         type: "broadcast",
         event: "undo",
-        payload: { strokeId: stroke.id },
+        payload: { strokeId: targetId },
       });
-      await persistOp({ v: 2, type: "undo", strokeId: stroke.id });
+      await persistOp({ v: 2, type: "undo", strokeId: targetId });
       return;
     }
-  }, [locked, isTutor, userId, syncUndoRedoState, scheduleDraw, persistOp]);
 
-  const handleRedo = useCallback(async () => {
-    if (locked && !isTutor) return;
-    const stroke = redoStackRef.current.pop();
-    if (!stroke) return;
-    if (!strokesRef.current.some((s) => s.id === stroke.id)) {
-      strokesRef.current = [...strokesRef.current, stroke];
+    const beforeById = new Map(entry.before.map((s) => [s.id, s]));
+    strokesRef.current = strokesRef.current.map(
+      (s) => beforeById.get(s.id) ?? s
+    );
+    if (selectedStrokeIdsRef.current.size > 0) {
+      moveBoundsRef.current = computeStrokesUnionRect(
+        strokesRef.current,
+        selectedStrokeIdsRef.current
+      );
     }
+    redoStackRef.current.push(entry);
     syncUndoRedoState();
     scheduleDraw();
     channelRef.current?.send({
       type: "broadcast",
-      event: "stroke_end",
-      payload: { stroke },
+      event: "strokes_move",
+      payload: { strokes: entry.before },
     });
-    await persistOp({ v: 2, type: "stroke", stroke });
+    await persistOp({ v: 2, type: "strokes", strokes: entry.before });
+  }, [locked, isTutor, userId, syncUndoRedoState, scheduleDraw, persistOp]);
+
+  const handleRedo = useCallback(async () => {
+    if (locked && !isTutor) return;
+    const entry = redoStackRef.current.pop();
+    if (!entry) return;
+
+    if (entry.kind === "add") {
+      if (!strokesRef.current.some((s) => s.id === entry.stroke.id)) {
+        strokesRef.current = [...strokesRef.current, entry.stroke];
+      }
+      undoStackRef.current.push(entry);
+      syncUndoRedoState();
+      scheduleDraw();
+      channelRef.current?.send({
+        type: "broadcast",
+        event: "stroke_end",
+        payload: { stroke: entry.stroke },
+      });
+      await persistOp({ v: 2, type: "stroke", stroke: entry.stroke });
+      return;
+    }
+
+    const afterById = new Map(entry.after.map((s) => [s.id, s]));
+    strokesRef.current = strokesRef.current.map(
+      (s) => afterById.get(s.id) ?? s
+    );
+    if (selectedStrokeIdsRef.current.size > 0) {
+      moveBoundsRef.current = computeStrokesUnionRect(
+        strokesRef.current,
+        selectedStrokeIdsRef.current
+      );
+    }
+    undoStackRef.current.push(entry);
+    syncUndoRedoState();
+    scheduleDraw();
+    channelRef.current?.send({
+      type: "broadcast",
+      event: "strokes_move",
+      payload: { strokes: entry.after },
+    });
+    await persistOp({ v: 2, type: "strokes", strokes: entry.after });
   }, [locked, isTutor, syncUndoRedoState, scheduleDraw, persistOp]);
 
   const handleZoomBy = useCallback(
@@ -1382,6 +1815,7 @@ export default function Board({
 
     function onKeyDown(e: KeyboardEvent) {
       if (e.key === "Escape") {
+        setConfirmingClear(false);
         if (isTutor) dismissSelection();
         clearMoveSelection();
         return;
@@ -1434,8 +1868,17 @@ export default function Board({
     // eslint-disable-next-line react-hooks/exhaustive-deps
   }, [isTutor, handleUndo, handleRedo, onReviewSelect, scheduleDraw]);
 
+  useEffect(() => {
+    if (!confirmingClear) return;
+    const timer = window.setTimeout(() => setConfirmingClear(false), 4000);
+    return () => window.clearTimeout(timer);
+  }, [confirmingClear]);
+
   async function handleClear() {
+    setConfirmingClear(false);
+    dismissSelection();
     strokesRef.current = [];
+    undoStackRef.current = [];
     redoStackRef.current = [];
     remoteDraftsRef.current.clear();
     currentStrokeRef.current = null;
@@ -1507,10 +1950,15 @@ export default function Board({
             : "default"
           : tool === "select"
             ? "crosshair"
-            : "default";
+            : tool === "text"
+              ? "text"
+              : "default";
 
   const checkingScreenPos = checkingRect
     ? worldToScreen(checkingRect.x, checkingRect.y, camera)
+    : null;
+  const textEditorScreenPos = textEditor
+    ? worldToScreen(textEditor.x, textEditor.y, camera)
     : null;
 
   return (
@@ -1548,153 +1996,370 @@ export default function Board({
         {children?.(camera)}
       </div>
 
-      {/* ---- Floating HUD (all panels sit over the full-screen canvas) ---- */}
-      <div className="pointer-events-none fixed inset-0 z-30">
-        {/* Top-left: Back, Subject · Form + Chapter, Role chip */}
-        <div className="floating-panel pointer-events-auto absolute left-4 top-4 flex items-center gap-3 rounded-2xl px-3 py-2">
-          <Link
-            href={isTutor ? "/dashboard" : "/vault"}
-            aria-label="Back"
-            className="flex h-8 w-8 items-center justify-center rounded-xl border border-[#EADFD3] bg-[#FFFDF9] text-sm font-bold text-[#3D3129] transition-colors hover:bg-[#F7EFE6]"
-          >
-            ←
-          </Link>
-          <div className="leading-tight">
-            <div className="text-sm font-extrabold text-[#2D241E]">
-              {roomSubject ?? "Chemistry"} · Form {roomForm ?? 4}
-            </div>
-            {roomChapter && (
-              <div className="max-w-[200px] truncate text-xs font-medium text-[#7C6D60]">
-                {roomChapter}
-              </div>
-            )}
-          </div>
-          <span className="rounded-full bg-[#F3EAE0] px-2.5 py-1 text-[11px] font-bold text-[#6E5C4D]">
-            {isTutor ? "Tutor view" : "Student view"}
-          </span>
-        </div>
-
-        {/* Top-centre: Primary toolbar */}
-        <div className="floating-panel pointer-events-auto absolute left-1/2 top-4 flex -translate-x-1/2 items-center gap-1 rounded-2xl px-2 py-1.5">
-          <button
-            type="button"
-            className={toolBtnClass(tool === "pen")}
-            onClick={() => selectTool("pen")}
-          >
-            Pen
-          </button>
-          <button
-            type="button"
-            className={toolBtnClass(tool === "eraser")}
-            onClick={() => selectTool("eraser")}
-          >
-            Eraser
-          </button>
-          <button
-            type="button"
-            title="Select and move drawings (hold Space to pan)"
-            className={`inline-flex items-center gap-1.5 ${toolBtnClass(tool === "move")}`}
-            onClick={() => selectTool("move")}
-          >
-            <svg
-              viewBox="0 0 16 16"
-              className="h-3.5 w-3.5 shrink-0"
-              fill="currentColor"
-              aria-hidden="true"
-            >
-              <path d="M3 2l10 5.5-4.3 1.4L7.3 13 3 2z" />
-            </svg>
-            Select
-          </button>
-          {isTutor && (
+      {/* Live inline text editor anchored in world coordinates */}
+      {textEditor && textEditorScreenPos && (
+        <div
+          className="pointer-events-auto absolute z-25 flex flex-col items-start gap-1.5"
+          style={{
+            left: Math.max(12, Math.min(textEditorScreenPos[0], typeof window !== "undefined" ? window.innerWidth - 220 : textEditorScreenPos[0])),
+            top: Math.max(12, textEditorScreenPos[1]),
+          }}
+          onPointerDown={(e) => e.stopPropagation()}
+          onWheel={(e) => e.stopPropagation()}
+        >
+          <textarea
+            ref={textAreaRef}
+            value={textEditor.value}
+            rows={Math.max(1, textEditor.value.split("\n").length)}
+            placeholder="Type text..."
+            aria-label="Whiteboard text input"
+            onChange={(e) => {
+              const nextVal = e.target.value;
+              setTextEditor((prev) =>
+                prev ? { ...prev, value: nextVal } : prev
+              );
+            }}
+            onKeyDown={(e) => {
+              e.stopPropagation();
+              if (e.key === "Escape") {
+                e.preventDefault();
+                cancelTextEditor();
+              } else if ((e.metaKey || e.ctrlKey) && e.key === "Enter") {
+                e.preventDefault();
+                commitTextEditor(textEditor);
+              }
+            }}
+            className="min-w-[200px] max-w-[min(480px,calc(100vw-24px))] resize rounded-xl border-2 border-dashed border-[#B5532F] bg-[#FFFDF9]/90 px-2.5 py-1.5 font-semibold shadow-sm outline-none placeholder:text-[#A5978B]"
+            style={{
+              color: textEditor.color,
+              fontSize: `${Math.max(12, Math.round(textEditor.fontSize * camera.zoom))}px`,
+              lineHeight: 1.35,
+              fontFamily: TEXT_FONT_FAMILY,
+            }}
+          />
+          <div className="flex items-center gap-1.5 rounded-xl border border-[#EADFD3] bg-[#FFFDF9] px-2 py-1 text-[11px] shadow-sm">
             <button
               type="button"
-              className={`rounded-xl px-3.5 py-1.5 text-xs font-bold text-white shadow-xs transition-colors ${
-                tool === "select"
-                  ? "bg-[#9E4524] ring-2 ring-[#B5532F]/35"
-                  : "bg-[#B5532F] hover:bg-[#9E4524]"
-              }`}
-              onClick={() => selectTool("select")}
+              onClick={() => commitTextEditor(textEditor)}
+              className="rounded-lg bg-[#B5532F] px-2.5 py-0.5 font-bold text-white transition-colors hover:bg-[#9E4524]"
             >
-              Review a step
+              Done
             </button>
-          )}
-          {isTutor && selection && (
             <button
               type="button"
-              className="rounded-xl border border-[#B5532F]/40 bg-[#FDF2EC] px-2.5 py-1.5 text-xs font-bold text-[#B5532F] transition-colors hover:bg-[#F9E7DF]"
-              onClick={dismissSelection}
+              onClick={cancelTextEditor}
+              className="rounded-lg px-2 py-0.5 font-semibold text-[#6E5C4D] transition-colors hover:bg-[#F5ECE2]"
             >
-              Dismiss
+              Cancel
             </button>
-          )}
-          <div className="mx-0.5 h-5 w-px bg-[#EADFD3]" />
-          <button
-            type="button"
-            disabled={(locked && !isTutor) || !canUndo}
-            className="rounded-xl px-2.5 py-1.5 text-xs font-bold text-[#3D3129] transition-colors hover:bg-[#F5ECE2] disabled:cursor-default disabled:text-[#B8A99B] disabled:hover:bg-transparent"
-            onClick={() => void handleUndo()}
-          >
-            Undo
-          </button>
-          <button
-            type="button"
-            disabled={(locked && !isTutor) || !canRedo}
-            className="rounded-xl px-2.5 py-1.5 text-xs font-bold text-[#3D3129] transition-colors hover:bg-[#F5ECE2] disabled:cursor-default disabled:text-[#B8A99B] disabled:hover:bg-transparent"
-            onClick={() => void handleRedo()}
-          >
-            Redo
-          </button>
-        </div>
-
-        {/* Top-right: Student count chip, Copy room link, Log out */}
-        <div className="floating-panel pointer-events-auto absolute right-4 top-4 flex items-center gap-2 rounded-2xl px-3 py-1.5">
-          {isTutor && (
-            <span className="rounded-full bg-[#F3EAE0] px-2.5 py-1 text-xs font-semibold text-[#6E5C4D]">
-              {studentCount} student{studentCount === 1 ? "" : "s"} joined
+            <span className="hidden pl-1 text-[#8A7766] sm:inline">
+              Ctrl+Enter to place
             </span>
-          )}
-          {isTutor && <CopyLinkButton roomId={roomId} variant="floating" />}
-          <LogoutButton className="rounded-xl px-2.5 py-1.5 text-xs font-bold text-[#5C4E43] transition-colors hover:bg-[#F5ECE2] hover:text-[#2D241E]" />
+          </div>
         </div>
+      )}
 
-        {/* Status banners (non-blocking, below top-centre toolbar) */}
-        {(persistError || statusBanners) && (
-          <div className="absolute left-1/2 top-20 flex -translate-x-1/2 flex-col items-center gap-2">
-            {persistError && (
-              <div className="pointer-events-auto flex items-center gap-3 rounded-xl border border-[#E08A7A] bg-[#FDECE8] px-3.5 py-2 text-xs font-medium text-[#A63320] shadow-sm">
-                <span>{persistError}</span>
+      {/* ---- Floating HUD (all panels sit over the full-screen canvas) ---- */}
+      <div className="pointer-events-none fixed inset-0 z-30 flex flex-col justify-between p-2.5 sm:p-4">
+        {/* Top HUD stack */}
+        <div className="flex flex-col gap-2">
+          <div className="grid grid-cols-[minmax(0,1fr)_auto] items-center gap-2 xl:grid-cols-[1fr_auto_1fr] xl:items-start xl:gap-3">
+            {/* Top-left: Back, Subject · Form + Chapter, Role chip */}
+            <div className="floating-panel pointer-events-auto col-start-1 row-start-1 flex min-w-0 max-w-full items-center gap-2 justify-self-start rounded-2xl px-2.5 py-1.5 sm:gap-3 sm:px-3 sm:py-2">
+              <Link
+                href={isTutor ? "/dashboard" : "/vault"}
+                aria-label="Back"
+                className="flex h-8 w-8 shrink-0 items-center justify-center rounded-xl border border-[#EADFD3] bg-[#FFFDF9] text-sm font-bold text-[#3D3129] transition-colors hover:bg-[#F7EFE6]"
+              >
+                ←
+              </Link>
+              <div className="min-w-0 leading-tight">
+                <div className="truncate text-xs font-extrabold text-[#2D241E] sm:text-sm">
+                  {roomSubject ?? "Chemistry"} · Form {roomForm ?? 4}
+                </div>
+                {roomChapter && (
+                  <div className="max-w-[140px] truncate text-[11px] font-medium text-[#7C6D60] sm:max-w-[200px] sm:text-xs">
+                    {roomChapter}
+                  </div>
+                )}
+              </div>
+              <span className="hidden shrink-0 rounded-full bg-[#F3EAE0] px-2.5 py-1 text-[11px] font-bold text-[#6E5C4D] md:inline-flex">
+                {isTutor ? "Tutor view" : "Student view"}
+              </span>
+            </div>
+
+            {/* Top-centre (desktop) / Row 2 (mobile & tablet): Primary toolbar */}
+            <div className="floating-panel pointer-events-auto col-span-2 row-start-2 flex max-w-full items-center gap-1 overflow-x-auto justify-self-center rounded-2xl px-2 py-1.5 xl:col-span-1 xl:col-start-2 xl:row-start-1">
+              <button
+                type="button"
+                className={`shrink-0 whitespace-nowrap ${toolBtnClass(tool === "pen")}`}
+                onClick={() => selectTool("pen")}
+              >
+                Pen
+              </button>
+              <button
+                type="button"
+                className={`shrink-0 whitespace-nowrap ${toolBtnClass(tool === "eraser")}`}
+                onClick={() => selectTool("eraser")}
+              >
+                Eraser
+              </button>
+              <button
+                type="button"
+                title="Click anywhere on the board to type text"
+                className={`shrink-0 whitespace-nowrap ${toolBtnClass(tool === "text")}`}
+                onClick={() => selectTool("text")}
+              >
+                Text
+              </button>
+              <button
+                type="button"
+                title="Select and move drawings (hold Space to pan)"
+                className={`inline-flex shrink-0 items-center gap-1.5 whitespace-nowrap ${toolBtnClass(tool === "move")}`}
+                onClick={() => selectTool("move")}
+              >
+                <svg
+                  viewBox="0 0 16 16"
+                  className="h-3.5 w-3.5 shrink-0"
+                  fill="currentColor"
+                  aria-hidden="true"
+                >
+                  <path d="M3 2l10 5.5-4.3 1.4L7.3 13 3 2z" />
+                </svg>
+                Select
+              </button>
+              {isTutor && (
                 <button
                   type="button"
-                  onClick={() => setPersistError(null)}
-                  className="font-bold underline"
+                  className={`shrink-0 whitespace-nowrap rounded-xl px-3 py-1.5 text-xs font-bold text-white shadow-xs transition-colors sm:px-3.5 ${
+                    tool === "select"
+                      ? "bg-[#9E4524] ring-2 ring-[#B5532F]/35"
+                      : "bg-[#B5532F] hover:bg-[#9E4524]"
+                  }`}
+                  onClick={() => selectTool("select")}
+                >
+                  <span className="sm:hidden">Review</span>
+                  <span className="hidden sm:inline">Review a step</span>
+                </button>
+              )}
+              {isTutor && selection && (
+                <button
+                  type="button"
+                  className="shrink-0 whitespace-nowrap rounded-xl border border-[#B5532F]/40 bg-[#FDF2EC] px-2.5 py-1.5 text-xs font-bold text-[#B5532F] transition-colors hover:bg-[#F9E7DF]"
+                  onClick={dismissSelection}
                 >
                   Dismiss
                 </button>
-              </div>
-            )}
-            {statusBanners}
-          </div>
-        )}
+              )}
+              <div className="mx-0.5 h-5 w-px shrink-0 bg-[#EADFD3]" />
+              <button
+                type="button"
+                disabled={(locked && !isTutor) || !canUndo}
+                className="shrink-0 whitespace-nowrap rounded-xl px-2.5 py-1.5 text-xs font-bold text-[#3D3129] transition-colors hover:bg-[#F5ECE2] disabled:cursor-default disabled:text-[#B8A99B] disabled:hover:bg-transparent"
+                onClick={() => void handleUndo()}
+              >
+                Undo
+              </button>
+              <button
+                type="button"
+                disabled={(locked && !isTutor) || !canRedo}
+                className="shrink-0 whitespace-nowrap rounded-xl px-2.5 py-1.5 text-xs font-bold text-[#3D3129] transition-colors hover:bg-[#F5ECE2] disabled:cursor-default disabled:text-[#B8A99B] disabled:hover:bg-transparent"
+                onClick={() => void handleRedo()}
+              >
+                Redo
+              </button>
+            </div>
 
-        {/* Left panel: Colour dots & Thin / Thick */}
-        <div className="floating-panel pointer-events-auto absolute left-4 top-24 flex flex-col gap-3 rounded-2xl p-3">
+            {/* Top-right: Live student presence chip, Copy link, Log out */}
+            <div className="floating-panel pointer-events-auto col-start-2 row-start-1 flex items-center gap-1.5 justify-self-end rounded-2xl px-2 py-1.5 sm:gap-2 sm:px-3 xl:col-start-3">
+              {isTutor && (
+                <span
+                  title={
+                    onlineStudentCount !== undefined && onlineStudentCount > 0
+                      ? `${onlineStudentCount} student${onlineStudentCount === 1 ? "" : "s"} online now (${studentCount} joined)`
+                      : `${studentCount} student${studentCount === 1 ? "" : "s"} joined`
+                  }
+                  className="inline-flex shrink-0 items-center gap-1.5 whitespace-nowrap rounded-full bg-[#F3EAE0] px-2.5 py-1 text-xs font-semibold text-[#6E5C4D]"
+                >
+                  <span
+                    className={`h-2 w-2 rounded-full ${
+                      onlineStudentCount !== undefined && onlineStudentCount > 0
+                        ? "bg-[#2F6842]"
+                        : "bg-[#B8A99B]"
+                    }`}
+                    aria-hidden="true"
+                  />
+                  <span className="sm:hidden">
+                    {onlineStudentCount !== undefined && onlineStudentCount > 0
+                      ? onlineStudentCount
+                      : studentCount}
+                  </span>
+                  <span className="hidden sm:inline">
+                    {onlineStudentCount !== undefined && onlineStudentCount > 0
+                      ? `${onlineStudentCount} online`
+                      : `${studentCount} student${studentCount === 1 ? "" : "s"} joined`}
+                  </span>
+                </span>
+              )}
+              {isTutor && (
+                <CopyLinkButton
+                  roomId={roomId}
+                  variant="floating"
+                  label="Copy link"
+                />
+              )}
+              <LogoutButton className="shrink-0 whitespace-nowrap rounded-xl px-2.5 py-1.5 text-xs font-bold text-[#5C4E43] transition-colors hover:bg-[#F5ECE2] hover:text-[#2D241E]" />
+            </div>
+          </div>
+
+          {/* Mobile & tablet pen/text sub-toolbar (single compact pill below primary toolbar) */}
+          {(tool === "pen" || tool === "text") && (
+            <div className="floating-panel pointer-events-auto flex items-center gap-2.5 self-center rounded-2xl px-3 py-1.5 xl:hidden">
+              <div className="flex items-center gap-2">
+                {PEN_COLORS.map((c, i) => {
+                  const selected = penColor === c;
+                  return (
+                    <button
+                      key={c}
+                      type="button"
+                      title={`${colorLabels[i]} ${tool === "text" ? "text" : "pen"}`}
+                      aria-label={`${colorLabels[i]} ${tool === "text" ? "text" : "pen"}`}
+                      onClick={() => {
+                        setPenColor(c);
+                        if (tool === "text") {
+                          setTextEditor((prev) =>
+                            prev ? { ...prev, color: c } : prev
+                          );
+                        } else {
+                          setTool("pen");
+                        }
+                      }}
+                      className={`h-5 w-5 rounded-full transition-transform ${
+                        selected
+                          ? "scale-105 ring-2 ring-[#2D241E] ring-offset-2 ring-offset-[#FFFDF9]"
+                          : "hover:scale-105"
+                      }`}
+                      style={{ backgroundColor: c }}
+                    />
+                  );
+                })}
+              </div>
+              <div className="h-4 w-px bg-[#EADFD3]" />
+              {tool === "text" ? (
+                <div className="flex items-center gap-1.5">
+                  <button
+                    type="button"
+                    className={`rounded-xl border px-2.5 py-1 text-xs font-bold transition-colors ${
+                      textSize === TEXT_SIZES.small
+                        ? "border-[#B5532F] bg-[#FDF2EC] text-[#B5532F]"
+                        : "border-[#EADFD3] bg-[#FFFDF9] text-[#5C4E43] hover:bg-[#F7EFE6]"
+                    }`}
+                    onClick={() => {
+                      setTextSize(TEXT_SIZES.small);
+                      setTextEditor((prev) =>
+                        prev ? { ...prev, fontSize: TEXT_SIZES.small } : prev
+                      );
+                    }}
+                  >
+                    Normal
+                  </button>
+                  <button
+                    type="button"
+                    className={`rounded-xl border px-2.5 py-1 text-xs font-bold transition-colors ${
+                      textSize === TEXT_SIZES.large
+                        ? "border-[#B5532F] bg-[#FDF2EC] text-[#B5532F]"
+                        : "border-[#EADFD3] bg-[#FFFDF9] text-[#5C4E43] hover:bg-[#F7EFE6]"
+                    }`}
+                    onClick={() => {
+                      setTextSize(TEXT_SIZES.large);
+                      setTextEditor((prev) =>
+                        prev ? { ...prev, fontSize: TEXT_SIZES.large } : prev
+                      );
+                    }}
+                  >
+                    Large
+                  </button>
+                </div>
+              ) : (
+                <div className="flex items-center gap-1.5">
+                  <button
+                    type="button"
+                    className={`rounded-xl border px-2.5 py-1 text-xs font-bold transition-colors ${
+                      penWidth === PEN_WIDTHS.thin
+                        ? "border-[#B5532F] bg-[#FDF2EC] text-[#B5532F]"
+                        : "border-[#EADFD3] bg-[#FFFDF9] text-[#5C4E43] hover:bg-[#F7EFE6]"
+                    }`}
+                    onClick={() => {
+                      setTool("pen");
+                      setPenWidth(PEN_WIDTHS.thin);
+                    }}
+                  >
+                    Thin
+                  </button>
+                  <button
+                    type="button"
+                    className={`rounded-xl border px-2.5 py-1 text-xs font-bold transition-colors ${
+                      penWidth === PEN_WIDTHS.thick
+                        ? "border-[#B5532F] bg-[#FDF2EC] text-[#B5532F]"
+                        : "border-[#EADFD3] bg-[#FFFDF9] text-[#5C4E43] hover:bg-[#F7EFE6]"
+                    }`}
+                    onClick={() => {
+                      setTool("pen");
+                      setPenWidth(PEN_WIDTHS.thick);
+                    }}
+                  >
+                    Thick
+                  </button>
+                </div>
+              )}
+            </div>
+          )}
+
+          {/* Status banners (non-blocking, neatly stacked below top HUD) */}
+          {(persistError || statusBanners) && (
+            <div className="flex max-w-full flex-col items-center gap-2 self-center">
+              {persistError && (
+                <div className="pointer-events-auto flex items-center gap-3 rounded-xl border border-[#E08A7A] bg-[#FDECE8] px-3.5 py-2 text-xs font-medium text-[#A63320] shadow-sm">
+                  <span>{persistError}</span>
+                  <button
+                    type="button"
+                    onClick={() => setPersistError(null)}
+                    className="font-bold underline"
+                  >
+                    Dismiss
+                  </button>
+                </div>
+              )}
+              {statusBanners}
+            </div>
+          )}
+        </div>
+
+        {/* Desktop left panel: Colour dots & Thickness / Text size */}
+        <div className="floating-panel pointer-events-auto fixed left-4 top-24 hidden flex-col gap-3 rounded-2xl p-3 xl:flex">
           <div>
             <div className="mb-2 text-[11px] font-bold text-[#8A7766]">
               Colour
             </div>
             <div className="flex items-center gap-2">
               {PEN_COLORS.map((c, i) => {
-                const selected = tool === "pen" && penColor === c;
+                const selected =
+                  (tool === "pen" || tool === "text") && penColor === c;
                 return (
                   <button
                     key={c}
                     type="button"
-                    title={`${colorLabels[i]} pen`}
-                    aria-label={`${colorLabels[i]} pen`}
+                    title={`${colorLabels[i]} ${tool === "text" ? "text" : "pen"}`}
+                    aria-label={`${colorLabels[i]} ${tool === "text" ? "text" : "pen"}`}
                     onClick={() => {
-                      setTool("pen");
                       setPenColor(c);
+                      if (tool === "text") {
+                        setTextEditor((prev) =>
+                          prev ? { ...prev, color: c } : prev
+                        );
+                      } else {
+                        setTool("pen");
+                      }
                     }}
                     className={`h-6 w-6 rounded-full transition-transform ${
                       selected
@@ -1707,114 +2372,184 @@ export default function Board({
               })}
             </div>
           </div>
-          <div>
-            <div className="mb-2 text-[11px] font-bold text-[#8A7766]">
-              Thickness
+          {tool === "text" ? (
+            <div>
+              <div className="mb-2 text-[11px] font-bold text-[#8A7766]">
+                Text size
+              </div>
+              <div className="flex items-center gap-1.5">
+                <button
+                  type="button"
+                  className={`rounded-xl border px-2.5 py-1 text-xs font-bold transition-colors ${
+                    textSize === TEXT_SIZES.small
+                      ? "border-[#B5532F] bg-[#FDF2EC] text-[#B5532F]"
+                      : "border-[#EADFD3] bg-[#FFFDF9] text-[#5C4E43] hover:bg-[#F7EFE6]"
+                  }`}
+                  onClick={() => {
+                    setTextSize(TEXT_SIZES.small);
+                    setTextEditor((prev) =>
+                      prev ? { ...prev, fontSize: TEXT_SIZES.small } : prev
+                    );
+                  }}
+                >
+                  Normal
+                </button>
+                <button
+                  type="button"
+                  className={`rounded-xl border px-2.5 py-1 text-xs font-bold transition-colors ${
+                    textSize === TEXT_SIZES.large
+                      ? "border-[#B5532F] bg-[#FDF2EC] text-[#B5532F]"
+                      : "border-[#EADFD3] bg-[#FFFDF9] text-[#5C4E43] hover:bg-[#F7EFE6]"
+                  }`}
+                  onClick={() => {
+                    setTextSize(TEXT_SIZES.large);
+                    setTextEditor((prev) =>
+                      prev ? { ...prev, fontSize: TEXT_SIZES.large } : prev
+                    );
+                  }}
+                >
+                  Large
+                </button>
+              </div>
             </div>
-            <div className="flex items-center gap-1.5">
-              <button
-                type="button"
-                className={`rounded-xl border px-2.5 py-1 text-xs font-bold transition-colors ${
-                  tool === "pen" && penWidth === PEN_WIDTHS.thin
-                    ? "border-[#B5532F] bg-[#FDF2EC] text-[#B5532F]"
-                    : "border-[#EADFD3] bg-[#FFFDF9] text-[#5C4E43] hover:bg-[#F7EFE6]"
-                }`}
-                onClick={() => {
-                  setTool("pen");
-                  setPenWidth(PEN_WIDTHS.thin);
-                }}
-              >
-                Thin
-              </button>
-              <button
-                type="button"
-                className={`rounded-xl border px-2.5 py-1 text-xs font-bold transition-colors ${
-                  tool === "pen" && penWidth === PEN_WIDTHS.thick
-                    ? "border-[#B5532F] bg-[#FDF2EC] text-[#B5532F]"
-                    : "border-[#EADFD3] bg-[#FFFDF9] text-[#5C4E43] hover:bg-[#F7EFE6]"
-                }`}
-                onClick={() => {
-                  setTool("pen");
-                  setPenWidth(PEN_WIDTHS.thick);
-                }}
-              >
-                Thick
-              </button>
-            </div>
-          </div>
-        </div>
-
-        {/* Bottom-left: Zoom controls & Fit to content */}
-        <div className="floating-panel pointer-events-auto absolute bottom-4 left-4 flex items-center gap-1 rounded-2xl px-2.5 py-1.5 text-xs">
-          <button
-            type="button"
-            aria-label="Zoom out"
-            disabled={camera.zoom <= MIN_ZOOM}
-            onClick={() => handleZoomBy(1 / 1.25)}
-            className="rounded-lg px-2 py-1 font-bold text-[#3D3129] transition-colors hover:bg-[#F5ECE2] disabled:cursor-default disabled:text-[#B3A496] disabled:hover:bg-transparent"
-          >
-            −
-          </button>
-          <span className="min-w-[44px] text-center font-bold text-[#3D3129]">
-            {Math.round(camera.zoom * 100)}%
-          </span>
-          <button
-            type="button"
-            aria-label="Zoom in"
-            disabled={camera.zoom >= MAX_ZOOM}
-            onClick={() => handleZoomBy(1.25)}
-            className="rounded-lg px-2 py-1 font-bold text-[#3D3129] transition-colors hover:bg-[#F5ECE2] disabled:cursor-default disabled:text-[#B3A496] disabled:hover:bg-transparent"
-          >
-            +
-          </button>
-          <div className="mx-1 h-4 w-px bg-[#EADFD3]" />
-          <button
-            type="button"
-            onClick={handleFitToContent}
-            className="rounded-lg px-2 py-1 font-bold text-[#3D3129] transition-colors hover:bg-[#F5ECE2]"
-          >
-            Fit to content
-          </button>
-        </div>
-
-        {/* Bottom-centre: Tutor screen-share pill / Student locked pill */}
-        <div className="absolute bottom-4 left-1/2 flex -translate-x-1/2 flex-col items-center gap-1.5">
-          {locked && !isTutor && (
-            <div className="pointer-events-auto rounded-full border border-[#EBD6BE] bg-[#FDF2E6] px-3.5 py-1.5 text-xs font-semibold text-[#9A6338] shadow-xs">
-              Board locked by tutor — you can watch but not draw.
+          ) : (
+            <div>
+              <div className="mb-2 text-[11px] font-bold text-[#8A7766]">
+                Thickness
+              </div>
+              <div className="flex items-center gap-1.5">
+                <button
+                  type="button"
+                  className={`rounded-xl border px-2.5 py-1 text-xs font-bold transition-colors ${
+                    tool === "pen" && penWidth === PEN_WIDTHS.thin
+                      ? "border-[#B5532F] bg-[#FDF2EC] text-[#B5532F]"
+                      : "border-[#EADFD3] bg-[#FFFDF9] text-[#5C4E43] hover:bg-[#F7EFE6]"
+                  }`}
+                  onClick={() => {
+                    setTool("pen");
+                    setPenWidth(PEN_WIDTHS.thin);
+                  }}
+                >
+                  Thin
+                </button>
+                <button
+                  type="button"
+                  className={`rounded-xl border px-2.5 py-1 text-xs font-bold transition-colors ${
+                    tool === "pen" && penWidth === PEN_WIDTHS.thick
+                      ? "border-[#B5532F] bg-[#FDF2EC] text-[#B5532F]"
+                      : "border-[#EADFD3] bg-[#FFFDF9] text-[#5C4E43] hover:bg-[#F7EFE6]"
+                  }`}
+                  onClick={() => {
+                    setTool("pen");
+                    setPenWidth(PEN_WIDTHS.thick);
+                  }}
+                >
+                  Thick
+                </button>
+              </div>
             </div>
           )}
+        </div>
+
+        {/* Bottom HUD row */}
+        <div className="grid w-full grid-cols-2 items-center gap-2 xl:grid-cols-[1fr_auto_1fr]">
+          {/* Bottom-left: Zoom controls & Fit to content */}
+          <div className="floating-panel pointer-events-auto col-start-1 row-start-2 flex items-center gap-0.5 justify-self-start rounded-2xl px-2 py-1.5 text-xs sm:gap-1 sm:px-2.5 xl:col-start-1 xl:row-start-1">
+            <button
+              type="button"
+              aria-label="Zoom out"
+              disabled={camera.zoom <= MIN_ZOOM}
+              onClick={() => handleZoomBy(1 / 1.25)}
+              className="rounded-lg px-2 py-1 font-bold text-[#3D3129] transition-colors hover:bg-[#F5ECE2] disabled:cursor-default disabled:text-[#B3A496] disabled:hover:bg-transparent"
+            >
+              −
+            </button>
+            <span className="min-w-[40px] text-center font-bold text-[#3D3129] sm:min-w-[44px]">
+              {Math.round(camera.zoom * 100)}%
+            </span>
+            <button
+              type="button"
+              aria-label="Zoom in"
+              disabled={camera.zoom >= MAX_ZOOM}
+              onClick={() => handleZoomBy(1.25)}
+              className="rounded-lg px-2 py-1 font-bold text-[#3D3129] transition-colors hover:bg-[#F5ECE2] disabled:cursor-default disabled:text-[#B3A496] disabled:hover:bg-transparent"
+            >
+              +
+            </button>
+            <div className="mx-0.5 h-4 w-px bg-[#EADFD3] sm:mx-1" />
+            <button
+              type="button"
+              onClick={handleFitToContent}
+              className="whitespace-nowrap rounded-lg px-2 py-1 font-bold text-[#3D3129] transition-colors hover:bg-[#F5ECE2]"
+            >
+              <span className="sm:hidden">Fit</span>
+              <span className="hidden sm:inline">Fit to content</span>
+            </button>
+          </div>
+
+          {/* Bottom-centre: Tutor screen-share pill / Student locked pill */}
+          {((locked && !isTutor) || isTutor) && (
+            <div className="col-span-2 row-start-1 flex flex-col items-center gap-1.5 justify-self-center xl:col-span-1 xl:col-start-2 xl:row-start-1">
+              {locked && !isTutor && (
+                <div className="pointer-events-auto rounded-full border border-[#EBD6BE] bg-[#FDF2E6] px-3.5 py-1.5 text-center text-[11px] font-semibold text-[#9A6338] shadow-xs sm:text-xs">
+                  Board locked by tutor — you can watch but not draw.
+                </div>
+              )}
+              {isTutor && (
+                <div className="pointer-events-auto rounded-full border border-[#EBD6BE] bg-[#FDF2E6] px-3.5 py-1.5 text-center text-[11px] font-semibold text-[#9A6338] shadow-xs sm:text-xs">
+                  Don&apos;t screen-share this tab
+                </div>
+              )}
+            </div>
+          )}
+
+          {/* Bottom-right (tutor only): Lock board, Clear (two-step confirmation) */}
           {isTutor && (
-            <div className="pointer-events-auto rounded-full border border-[#EBD6BE] bg-[#FDF2E6] px-3.5 py-1.5 text-xs font-semibold text-[#9A6338] shadow-xs">
-              Don&apos;t screen-share this tab
+            <div className="floating-panel pointer-events-auto col-start-2 row-start-2 flex items-center gap-1.5 justify-self-end rounded-2xl px-2 py-1.5 sm:px-2.5 xl:col-start-3 xl:row-start-1">
+              <button
+                type="button"
+                className={`whitespace-nowrap rounded-xl px-2.5 py-1.5 text-xs font-bold transition-colors sm:px-3 ${
+                  locked
+                    ? "bg-[#FDF2EC] text-[#B5532F]"
+                    : "text-[#3D3129] hover:bg-[#F5ECE2]"
+                }`}
+                onClick={handleToggleLock}
+              >
+                <span className="sm:hidden">{locked ? "Unlock" : "Lock"}</span>
+                <span className="hidden sm:inline">
+                  {locked ? "Unlock board" : "Lock board"}
+                </span>
+              </button>
+              <div className="h-4 w-px bg-[#EADFD3]" />
+              {confirmingClear ? (
+                <div className="flex items-center gap-1">
+                  <button
+                    type="button"
+                    className="whitespace-nowrap rounded-xl bg-[#B5532F] px-2.5 py-1.5 text-xs font-bold text-white transition-colors hover:bg-[#9E4524]"
+                    onClick={() => void handleClear()}
+                  >
+                    Confirm clear
+                  </button>
+                  <button
+                    type="button"
+                    className="whitespace-nowrap rounded-xl px-2 py-1.5 text-xs font-bold text-[#6E5C4D] transition-colors hover:bg-[#F5ECE2]"
+                    onClick={() => setConfirmingClear(false)}
+                  >
+                    Cancel
+                  </button>
+                </div>
+              ) : (
+                <button
+                  type="button"
+                  className="whitespace-nowrap rounded-xl px-2.5 py-1.5 text-xs font-bold text-[#B5532F] transition-colors hover:bg-[#FDF2EC] sm:px-3"
+                  onClick={() => setConfirmingClear(true)}
+                >
+                  Clear
+                </button>
+              )}
             </div>
           )}
         </div>
-
-        {/* Bottom-right (tutor only): Lock board, Clear */}
-        {isTutor && (
-          <div className="floating-panel pointer-events-auto absolute bottom-4 right-4 flex items-center gap-1.5 rounded-2xl px-2.5 py-1.5">
-            <button
-              type="button"
-              className={`rounded-xl px-3 py-1.5 text-xs font-bold transition-colors ${
-                locked
-                  ? "bg-[#FDF2EC] text-[#B5532F]"
-                  : "text-[#3D3129] hover:bg-[#F5ECE2]"
-              }`}
-              onClick={handleToggleLock}
-            >
-              {locked ? "Unlock board" : "Lock board"}
-            </button>
-            <div className="h-4 w-px bg-[#EADFD3]" />
-            <button
-              type="button"
-              className="rounded-xl px-3 py-1.5 text-xs font-bold text-[#B5532F] transition-colors hover:bg-[#FDF2EC]"
-              onClick={handleClear}
-            >
-              Clear
-            </button>
-          </div>
-        )}
       </div>
     </div>
   );

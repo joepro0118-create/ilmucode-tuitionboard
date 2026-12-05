@@ -4,7 +4,7 @@ import { useRouter } from "next/navigation";
 import { createClient } from "@/lib/supabase/client";
 
 export default function LogoutButton({
-  className = "border bg-black p-2 text-white",
+  className = "btn btn-secondary px-3.5 py-2 text-xs",
 }: {
   className?: string;
 }) {

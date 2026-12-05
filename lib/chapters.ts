@@ -1,8 +1,6 @@
 // Seeded SPM (KSSM) chapters for Biology, Chemistry and Physics.
 // Chapter names are stored verbatim in the `rooms` and `vault_cards` tables,
 // so the student's Vault groups cards under the same chapter as the room.
-// Items with a trailing VERIFY comment still need their exact KSSM wording
-// checked against the official syllabus.
 
 export const SUBJECTS = ["Biology", "Chemistry", "Physics"] as const;
 export type Subject = (typeof SUBJECTS)[number];
@@ -19,15 +17,15 @@ export const CHAPTERS: Record<Subject, Record<Form, readonly string[]>> = {
       "Chemical Composition in a Cell",
       "Metabolism and Enzymes",
       "Cell Division",
-      "Cellular Respiration", // VERIFY
-      "Respiration in Humans and Animals", // VERIFY
+      "Cellular Respiration",
+      "Respiratory Systems in Humans and Animals",
       "Nutrition and the Human Digestive System",
       "Transportation in Humans and Animals",
-      "Immunity in Humans", // VERIFY
+      "Immunity in Humans",
       "Coordination and Response in Humans",
-      "Homeostasis and the Human Urinary System", // VERIFY
-      "Support, Movement and Growth", // VERIFY
-      "Reproduction, Development and Growth in Humans and Animals",
+      "Homeostasis and the Human Urinary System",
+      "Support and Movement in Humans and Animals",
+      "Sexual Reproduction, Development and Growth in Humans and Animals",
     ],
     5: [
       "Plant Tissue Organisation and Growth",
