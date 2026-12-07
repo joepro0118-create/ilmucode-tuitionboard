@@ -56,8 +56,11 @@ export async function middleware(request: NextRequest) {
     (p) => pathname === p || pathname.startsWith(p + "/")
   );
 
-  // Unauthenticated user on a protected route -> /login?next=...
+  // Unauthenticated user on / or a protected route -> /login
   if (!user) {
+    if (pathname === "/") {
+      return NextResponse.redirect(new URL("/login", request.url));
+    }
     if (isProtected) {
       const loginUrl = new URL("/login", request.url);
       loginUrl.searchParams.set("next", next || pathname);
@@ -66,10 +69,11 @@ export async function middleware(request: NextRequest) {
     return response;
   }
 
-  // /dashboard and /room/* already query profiles and redirect to /onboarding
-  // if missing; skip the duplicate profile DB round-trip here.
+  // /dashboard, /vault, and /room/* already query profiles and redirect to
+  // /onboarding if missing; skip the duplicate profile DB round-trip here.
   if (
     pathname === "/dashboard" ||
+    pathname === "/vault" ||
     pathname === "/room" ||
     pathname.startsWith("/room/")
   ) {
@@ -95,9 +99,15 @@ export async function middleware(request: NextRequest) {
     return response;
   }
 
-  // Authenticated with a profile: keep them out of /login and /onboarding.
-  if (pathname === "/login" || pathname === "/onboarding") {
-    const dest = next || (profile.role === "tutor" ? "/dashboard" : "/vault");
+  // Authenticated with a profile: redirect / straight to their home, and keep
+  // them out of /login and /onboarding.
+  if (
+    pathname === "/" ||
+    pathname === "/login" ||
+    pathname === "/onboarding"
+  ) {
+    const home = profile.role === "tutor" ? "/dashboard" : "/vault";
+    const dest = pathname === "/" ? home : next || home;
     return NextResponse.redirect(new URL(dest, request.url));
   }
 

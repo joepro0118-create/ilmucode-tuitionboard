@@ -34,11 +34,18 @@ export default async function DashboardPage() {
     redirect("/login");
   }
 
-  const { data: profile } = await supabase
-    .from("profiles")
-    .select("name, email, role")
-    .eq("id", user.id)
-    .maybeSingle();
+  const [{ data: profile }, { data: rooms }] = await Promise.all([
+    supabase
+      .from("profiles")
+      .select("name, email, role")
+      .eq("id", user.id)
+      .maybeSingle(),
+    supabase
+      .from("rooms")
+      .select("id, subject, form, chapter, locked, created_at")
+      .eq("tutor_id", user.id)
+      .order("created_at", { ascending: false }),
+  ]);
 
   if (!profile) {
     redirect("/onboarding");
@@ -46,12 +53,6 @@ export default async function DashboardPage() {
   if (profile.role !== "tutor") {
     redirect("/vault");
   }
-
-  const { data: rooms } = await supabase
-    .from("rooms")
-    .select("id, subject, form, chapter, locked, created_at")
-    .eq("tutor_id", user.id)
-    .order("created_at", { ascending: false });
 
   return (
     <main className="min-h-screen bg-[#FBF6EF] text-[#3A2F2A]">
