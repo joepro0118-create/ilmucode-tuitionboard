@@ -22,21 +22,22 @@ export default async function RoomPage({
     redirect(`/login?next=/room/${id}`);
   }
 
-  const { data: profile } = await supabase
-    .from("profiles")
-    .select("name, role")
-    .eq("id", user.id)
-    .maybeSingle();
+  const [{ data: profile }, { data: room }] = await Promise.all([
+    supabase
+      .from("profiles")
+      .select("name, role")
+      .eq("id", user.id)
+      .maybeSingle(),
+    supabase
+      .from("rooms")
+      .select("id, tutor_id, subject, form, chapter, locked, created_at")
+      .eq("id", id)
+      .maybeSingle(),
+  ]);
 
   if (!profile) {
     redirect(`/onboarding?next=/room/${id}`);
   }
-
-  const { data: room } = await supabase
-    .from("rooms")
-    .select("id, tutor_id, subject, form, chapter, locked, created_at")
-    .eq("id", id)
-    .maybeSingle();
 
   if (!room) {
     notFound();
@@ -65,6 +66,8 @@ export default async function RoomPage({
 
   // One-tap join: automatically record student membership when opening /room/[id].
   // ignoreDuplicates: true uses ON CONFLICT DO NOTHING so INSERT-only RLS succeeds.
+  // Must run before shared_notes query so shared_notes_select_tutor_or_member RLS
+  // succeeds on a student's first visit.
   if (profile.role === "student") {
     await supabase
       .from("room_members")
@@ -74,34 +77,31 @@ export default async function RoomPage({
       );
   }
 
-  let students: RoomStudent[] = [];
-  if (isOwnerTutor) {
-    // Joined students (most recent first) with profile names for the
-    // Save-to-Vault selector. profiles(name) resolves via the
-    // profiles_select_room_tutor RLS policy.
-    const { data: memberRows } = await supabase
-      .from("room_members")
-      .select("student_id, joined_at, profiles(name)")
-      .eq("room_id", room.id)
-      .order("joined_at", { ascending: false });
-    students = (memberRows ?? []).map((row) => ({
-      studentId: row.student_id,
-      name: (row.profiles as { name?: string } | null)?.name ?? "Student",
-    }));
-  }
+  // Load joined students (tutor only), full board ops, and shared notes in parallel.
+  const [memberRowsResult, { ops: initialOps }, { data: sharedNoteRows }] =
+    await Promise.all([
+      isOwnerTutor
+        ? supabase
+            .from("room_members")
+            .select("student_id, joined_at, profiles(name)")
+            .eq("room_id", room.id)
+            .order("joined_at", { ascending: false })
+        : Promise.resolve({ data: null }),
+      fetchAllBoardOps(supabase, room.id),
+      supabase
+        .from("shared_notes")
+        .select("data")
+        .eq("room_id", room.id)
+        .order("created_at", { ascending: true }),
+    ]);
 
-  // Load the full board for late joiners / refreshes (paginated past 1,000
-  // rows, then replayed client-side via applyOps).
-  const { ops: initialOps } = await fetchAllBoardOps(supabase, room.id);
+  const students: RoomStudent[] = isOwnerTutor
+    ? (memberRowsResult.data ?? []).map((row) => ({
+        studentId: row.student_id,
+        name: (row.profiles as { name?: string } | null)?.name ?? "Student",
+      }))
+    : [];
 
-  // Load previously shared notes (tutor and joined students can SELECT via
-  // RLS; for students the room_members upsert above has already run so the
-  // shared_notes_select_tutor_or_member policy succeeds on first visit).
-  const { data: sharedNoteRows } = await supabase
-    .from("shared_notes")
-    .select("data")
-    .eq("room_id", room.id)
-    .order("created_at", { ascending: true });
   const initialSharedNotes: SharedNote[] = (sharedNoteRows ?? [])
     .map((row) => (row.data ?? null) as unknown)
     .filter(isSharedNote);

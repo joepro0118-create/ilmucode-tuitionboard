@@ -66,6 +66,16 @@ export async function middleware(request: NextRequest) {
     return response;
   }
 
+  // /dashboard and /room/* already query profiles and redirect to /onboarding
+  // if missing; skip the duplicate profile DB round-trip here.
+  if (
+    pathname === "/dashboard" ||
+    pathname === "/room" ||
+    pathname.startsWith("/room/")
+  ) {
+    return response;
+  }
+
   // Authenticated user: fetch profile role once.
   const { data: profile } = await supabase
     .from("profiles")
