@@ -1,5 +1,5 @@
-import { redirect } from "next/navigation";
 import { createClient } from "@/lib/supabase/server";
+import RedirectWithLoading from "@/components/RedirectWithLoading";
 
 export default async function Home() {
   const supabase = await createClient();
@@ -9,7 +9,7 @@ export default async function Home() {
   } = await supabase.auth.getUser();
 
   if (!user) {
-    redirect("/login");
+    return <RedirectWithLoading to="/login" />;
   }
 
   const { data: profile } = await supabase
@@ -19,8 +19,12 @@ export default async function Home() {
     .maybeSingle();
 
   if (!profile) {
-    redirect("/onboarding");
+    return <RedirectWithLoading to="/onboarding" />;
   }
 
-  redirect(profile.role === "tutor" ? "/dashboard" : "/vault");
+  return (
+    <RedirectWithLoading
+      to={profile.role === "tutor" ? "/dashboard" : "/vault"}
+    />
+  );
 }
