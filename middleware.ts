@@ -14,7 +14,9 @@ export async function middleware(request: NextRequest) {
   const { pathname, searchParams } = request.nextUrl;
 
   // Let auth callback exchange codes without redirect interference.
-  if (pathname.startsWith("/auth/callback")) {
+  // Let / pass straight through so app/loading.tsx streams immediately while
+  // app/page.tsx resolves the auth/role redirect.
+  if (pathname === "/" || pathname.startsWith("/auth/callback")) {
     return response;
   }
 
@@ -56,11 +58,8 @@ export async function middleware(request: NextRequest) {
     (p) => pathname === p || pathname.startsWith(p + "/")
   );
 
-  // Unauthenticated user on / or a protected route -> /login
+  // Unauthenticated user on a protected route -> /login?next=...
   if (!user) {
-    if (pathname === "/") {
-      return NextResponse.redirect(new URL("/login", request.url));
-    }
     if (isProtected) {
       const loginUrl = new URL("/login", request.url);
       loginUrl.searchParams.set("next", next || pathname);
@@ -99,15 +98,9 @@ export async function middleware(request: NextRequest) {
     return response;
   }
 
-  // Authenticated with a profile: redirect / straight to their home, and keep
-  // them out of /login and /onboarding.
-  if (
-    pathname === "/" ||
-    pathname === "/login" ||
-    pathname === "/onboarding"
-  ) {
-    const home = profile.role === "tutor" ? "/dashboard" : "/vault";
-    const dest = pathname === "/" ? home : next || home;
+  // Authenticated with a profile: keep them out of /login and /onboarding.
+  if (pathname === "/login" || pathname === "/onboarding") {
+    const dest = next || (profile.role === "tutor" ? "/dashboard" : "/vault");
     return NextResponse.redirect(new URL(dest, request.url));
   }
 
