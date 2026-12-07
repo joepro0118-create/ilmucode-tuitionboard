@@ -65,9 +65,18 @@ export type BoardOp =
   | { v?: 2; type: "strokes"; strokes: Stroke[] }
   | { v?: 2; type: "undo"; strokeId: string };
 
-export const PEN_COLORS: string[] = ["#111827", "#dc2626", "#2563eb"];
-export const PEN_WIDTHS = { thin: 3, thick: 7 };
-export const TEXT_SIZES = { small: 18, large: 28 };
+export const PEN_COLORS: string[] = [
+  "#111827",
+  "#2563eb",
+  "#dc2626",
+  "#16a34a",
+  "#ea580c",
+  "#7c3aed",
+  "#db2777",
+  "#0d9488",
+];
+export const PEN_WIDTHS = { small: 3, medium: 6, large: 11 };
+export const TEXT_SIZES = { small: 18, medium: 24, large: 32 };
 export const ERASER_WIDTH = 28;
 
 /** Convert a legacy v1 stroke (normalised [0..1]) into world units. */

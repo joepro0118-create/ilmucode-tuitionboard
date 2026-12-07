@@ -539,8 +539,9 @@ export default function Board({
   const [camera, setCamera] = useState<Camera>(DEFAULT_CAMERA);
   const [tool, setTool] = useState<Tool>("pen");
   const [penColor, setPenColor] = useState<string>(PEN_COLORS[0]);
-  const [penWidth, setPenWidth] = useState<number>(PEN_WIDTHS.thin);
+  const [penWidth, setPenWidth] = useState<number>(PEN_WIDTHS.small);
   const [textSize, setTextSize] = useState<number>(TEXT_SIZES.small);
+  const [showMoreColors, setShowMoreColors] = useState(false);
   const [textEditor, setTextEditor] = useState<ActiveTextEditor | null>(null);
   const editingTextIdRef = useRef<string | null>(null);
   const textAreaRef = useRef<HTMLTextAreaElement | null>(null);
@@ -1936,7 +1937,31 @@ export default function Board({
         : "text-[#3D3129] hover:bg-[#F5ECE2]"
     }`;
 
-  const colorLabels = ["Black", "Red", "Blue"];
+  const colorLabels = [
+    "Black",
+    "Blue",
+    "Red",
+    "Green",
+    "Orange",
+    "Purple",
+    "Pink",
+    "Teal",
+  ];
+  const primaryColors = PEN_COLORS.slice(0, 3);
+  const extraColors = PEN_COLORS.slice(3);
+  const isExtraColorSelected = extraColors.includes(penColor);
+  const sizeOptions =
+    tool === "text"
+      ? [
+          { label: "Small", value: TEXT_SIZES.small },
+          { label: "Medium", value: TEXT_SIZES.medium },
+          { label: "Large", value: TEXT_SIZES.large },
+        ]
+      : [
+          { label: "Small", value: PEN_WIDTHS.small },
+          { label: "Medium", value: PEN_WIDTHS.medium },
+          { label: "Large", value: PEN_WIDTHS.large },
+        ];
 
   const canvasCursor = isPanning
     ? "grabbing"
@@ -2214,16 +2239,16 @@ export default function Board({
 
           {/* Mobile & tablet pen/text sub-toolbar (single compact pill below primary toolbar) */}
           {(tool === "pen" || tool === "text") && (
-            <div className="floating-panel pointer-events-auto flex items-center gap-2.5 self-center rounded-2xl px-3 py-1.5 xl:hidden">
-              <div className="flex items-center gap-2">
-                {PEN_COLORS.map((c, i) => {
+            <div className="floating-panel pointer-events-auto flex flex-wrap items-center justify-center gap-2.5 self-center rounded-2xl px-3 py-2 xl:hidden">
+              <div className="flex flex-wrap items-center gap-2">
+                {(showMoreColors ? PEN_COLORS : primaryColors).map((c, i) => {
                   const selected = penColor === c;
                   return (
                     <button
                       key={c}
                       type="button"
-                      title={`${colorLabels[i]} ${tool === "text" ? "text" : "pen"}`}
-                      aria-label={`${colorLabels[i]} ${tool === "text" ? "text" : "pen"}`}
+                      title={`${colorLabels[i] ?? c} ${tool === "text" ? "text" : "pen"}`}
+                      aria-label={`${colorLabels[i] ?? c} ${tool === "text" ? "text" : "pen"}`}
                       onClick={() => {
                         setPenColor(c);
                         if (tool === "text") {
@@ -2234,84 +2259,66 @@ export default function Board({
                           setTool("pen");
                         }
                       }}
-                      className={`h-5 w-5 rounded-full transition-transform ${
+                      className={`h-5 w-5 rounded-full ring-1 ring-inset ring-black/10 transition-all ${
                         selected
-                          ? "scale-105 ring-2 ring-[#2D241E] ring-offset-2 ring-offset-[#FFFDF9]"
-                          : "hover:scale-105"
+                          ? "scale-110 ring-2 ring-[#2D241E] ring-offset-2 ring-offset-[#FFFDF9]"
+                          : "hover:scale-110"
                       }`}
                       style={{ backgroundColor: c }}
                     />
                   );
                 })}
+                <button
+                  type="button"
+                  title={showMoreColors ? "Show fewer colours" : "More colours"}
+                  aria-label={showMoreColors ? "Show fewer colours" : "More colours"}
+                  aria-expanded={showMoreColors}
+                  onClick={() => setShowMoreColors((prev) => !prev)}
+                  className={`flex h-5 w-5 items-center justify-center rounded-full border text-[11px] font-extrabold transition-all ${
+                    !showMoreColors && isExtraColorSelected
+                      ? "scale-105 border-[#2D241E] text-white ring-2 ring-[#2D241E] ring-offset-2 ring-offset-[#FFFDF9]"
+                      : "border-dashed border-[#CBBBA9] bg-[#F7EFE6] text-[#6E5C4D] hover:border-[#B5532F] hover:text-[#B5532F]"
+                  }`}
+                  style={
+                    !showMoreColors && isExtraColorSelected
+                      ? { backgroundColor: penColor }
+                      : undefined
+                  }
+                >
+                  {showMoreColors ? "−" : "+"}
+                </button>
               </div>
               <div className="h-4 w-px bg-[#EADFD3]" />
-              {tool === "text" ? (
-                <div className="flex items-center gap-1.5">
-                  <button
-                    type="button"
-                    className={`rounded-xl border px-2.5 py-1 text-xs font-bold transition-colors ${
-                      textSize === TEXT_SIZES.small
-                        ? "border-[#B5532F] bg-[#FDF2EC] text-[#B5532F]"
-                        : "border-[#EADFD3] bg-[#FFFDF9] text-[#5C4E43] hover:bg-[#F7EFE6]"
-                    }`}
-                    onClick={() => {
-                      setTextSize(TEXT_SIZES.small);
-                      setTextEditor((prev) =>
-                        prev ? { ...prev, fontSize: TEXT_SIZES.small } : prev
-                      );
-                    }}
-                  >
-                    Normal
-                  </button>
-                  <button
-                    type="button"
-                    className={`rounded-xl border px-2.5 py-1 text-xs font-bold transition-colors ${
-                      textSize === TEXT_SIZES.large
-                        ? "border-[#B5532F] bg-[#FDF2EC] text-[#B5532F]"
-                        : "border-[#EADFD3] bg-[#FFFDF9] text-[#5C4E43] hover:bg-[#F7EFE6]"
-                    }`}
-                    onClick={() => {
-                      setTextSize(TEXT_SIZES.large);
-                      setTextEditor((prev) =>
-                        prev ? { ...prev, fontSize: TEXT_SIZES.large } : prev
-                      );
-                    }}
-                  >
-                    Large
-                  </button>
-                </div>
-              ) : (
-                <div className="flex items-center gap-1.5">
-                  <button
-                    type="button"
-                    className={`rounded-xl border px-2.5 py-1 text-xs font-bold transition-colors ${
-                      penWidth === PEN_WIDTHS.thin
-                        ? "border-[#B5532F] bg-[#FDF2EC] text-[#B5532F]"
-                        : "border-[#EADFD3] bg-[#FFFDF9] text-[#5C4E43] hover:bg-[#F7EFE6]"
-                    }`}
-                    onClick={() => {
-                      setTool("pen");
-                      setPenWidth(PEN_WIDTHS.thin);
-                    }}
-                  >
-                    Thin
-                  </button>
-                  <button
-                    type="button"
-                    className={`rounded-xl border px-2.5 py-1 text-xs font-bold transition-colors ${
-                      penWidth === PEN_WIDTHS.thick
-                        ? "border-[#B5532F] bg-[#FDF2EC] text-[#B5532F]"
-                        : "border-[#EADFD3] bg-[#FFFDF9] text-[#5C4E43] hover:bg-[#F7EFE6]"
-                    }`}
-                    onClick={() => {
-                      setTool("pen");
-                      setPenWidth(PEN_WIDTHS.thick);
-                    }}
-                  >
-                    Thick
-                  </button>
-                </div>
-              )}
+              <div className="inline-flex items-center rounded-xl border border-[#EADFD3] bg-[#F6EFE6] p-0.5">
+                {sizeOptions.map(({ label, value }) => {
+                  const isSelected =
+                    tool === "text" ? textSize === value : penWidth === value;
+                  return (
+                    <button
+                      key={label}
+                      type="button"
+                      className={`rounded-[10px] px-2.5 py-1 text-[11px] font-bold transition-all ${
+                        isSelected
+                          ? "bg-[#FFFDF9] text-[#B5532F] shadow-xs"
+                          : "text-[#6E5C4D] hover:text-[#3A2F2A]"
+                      }`}
+                      onClick={() => {
+                        if (tool === "text") {
+                          setTextSize(value);
+                          setTextEditor((prev) =>
+                            prev ? { ...prev, fontSize: value } : prev
+                          );
+                        } else {
+                          setTool("pen");
+                          setPenWidth(value);
+                        }
+                      }}
+                    >
+                      {label}
+                    </button>
+                  );
+                })}
+              </div>
             </div>
           )}
 
@@ -2336,21 +2343,28 @@ export default function Board({
         </div>
 
         {/* Desktop left panel: Colour dots & Thickness / Text size */}
-        <div className="floating-panel pointer-events-auto fixed left-4 top-24 hidden flex-col gap-3 rounded-2xl p-3 xl:flex">
+        <div className="floating-panel pointer-events-auto fixed left-4 top-24 hidden w-[204px] flex-col gap-3 rounded-2xl p-3.5 xl:flex">
           <div>
-            <div className="mb-2 text-[11px] font-bold text-[#8A7766]">
-              Colour
+            <div className="mb-2.5 flex items-center justify-between">
+              <span className="text-[11px] font-bold tracking-wide text-[#8A7766] uppercase">
+                Colour
+              </span>
+              <span
+                className="h-2.5 w-2.5 rounded-full ring-1 ring-black/10"
+                style={{ backgroundColor: penColor }}
+                aria-hidden="true"
+              />
             </div>
-            <div className="flex items-center gap-2">
-              {PEN_COLORS.map((c, i) => {
+            <div className="flex items-center justify-between gap-2">
+              {primaryColors.map((c, i) => {
                 const selected =
                   (tool === "pen" || tool === "text") && penColor === c;
                 return (
                   <button
                     key={c}
                     type="button"
-                    title={`${colorLabels[i]} ${tool === "text" ? "text" : "pen"}`}
-                    aria-label={`${colorLabels[i]} ${tool === "text" ? "text" : "pen"}`}
+                    title={`${colorLabels[i] ?? c} ${tool === "text" ? "text" : "pen"}`}
+                    aria-label={`${colorLabels[i] ?? c} ${tool === "text" ? "text" : "pen"}`}
                     onClick={() => {
                       setPenColor(c);
                       if (tool === "text") {
@@ -2361,94 +2375,111 @@ export default function Board({
                         setTool("pen");
                       }
                     }}
-                    className={`h-6 w-6 rounded-full transition-transform ${
+                    className={`h-7 w-7 rounded-full ring-1 ring-inset ring-black/10 transition-all ${
                       selected
-                        ? "scale-105 ring-2 ring-[#2D241E] ring-offset-2 ring-offset-[#FFFDF9]"
-                        : "hover:scale-105"
+                        ? "scale-110 ring-2 ring-[#2D241E] ring-offset-2 ring-offset-[#FFFDF9]"
+                        : "hover:scale-110"
                     }`}
                     style={{ backgroundColor: c }}
                   />
                 );
               })}
+              <button
+                type="button"
+                title={showMoreColors ? "Show fewer colours" : "More colours"}
+                aria-label={showMoreColors ? "Show fewer colours" : "More colours"}
+                aria-expanded={showMoreColors}
+                onClick={() => setShowMoreColors((prev) => !prev)}
+                className={`flex h-7 w-7 items-center justify-center rounded-full border text-xs font-extrabold transition-all ${
+                  !showMoreColors &&
+                  (tool === "pen" || tool === "text") &&
+                  isExtraColorSelected
+                    ? "scale-105 border-[#2D241E] text-white ring-2 ring-[#2D241E] ring-offset-2 ring-offset-[#FFFDF9]"
+                    : "border-dashed border-[#CBBBA9] bg-[#F7EFE6] text-[#6E5C4D] hover:border-[#B5532F] hover:text-[#B5532F]"
+                }`}
+                style={
+                  !showMoreColors &&
+                  (tool === "pen" || tool === "text") &&
+                  isExtraColorSelected
+                    ? { backgroundColor: penColor }
+                    : undefined
+                }
+              >
+                {showMoreColors ? "−" : "+"}
+              </button>
+            </div>
+            {showMoreColors && (
+              <div className="mt-2.5 grid grid-cols-5 place-items-center gap-1.5 rounded-xl border border-[#EFE5DA] bg-[#FBF6EF] p-2">
+                {extraColors.map((c, i) => {
+                  const label = colorLabels[i + 3] ?? c;
+                  const selected =
+                    (tool === "pen" || tool === "text") && penColor === c;
+                  return (
+                    <button
+                      key={c}
+                      type="button"
+                      title={`${label} ${tool === "text" ? "text" : "pen"}`}
+                      aria-label={`${label} ${tool === "text" ? "text" : "pen"}`}
+                      onClick={() => {
+                        setPenColor(c);
+                        if (tool === "text") {
+                          setTextEditor((prev) =>
+                            prev ? { ...prev, color: c } : prev
+                          );
+                        } else {
+                          setTool("pen");
+                        }
+                      }}
+                      className={`h-6 w-6 rounded-full ring-1 ring-inset ring-black/10 transition-all ${
+                        selected
+                          ? "scale-110 ring-2 ring-[#2D241E] ring-offset-2 ring-offset-[#FBF6EF]"
+                          : "hover:scale-110"
+                      }`}
+                      style={{ backgroundColor: c }}
+                    />
+                  );
+                })}
+              </div>
+            )}
+          </div>
+          <div className="h-px bg-[#EFE5DA]" />
+          <div>
+            <div className="mb-2 text-[11px] font-bold tracking-wide text-[#8A7766] uppercase">
+              {tool === "text" ? "Text size" : "Size"}
+            </div>
+            <div className="grid grid-cols-3 rounded-xl border border-[#EADFD3] bg-[#F6EFE6] p-0.5">
+              {sizeOptions.map(({ label, value }) => {
+                const isSelected =
+                  tool === "text"
+                    ? textSize === value
+                    : tool === "pen" && penWidth === value;
+                return (
+                  <button
+                    key={label}
+                    type="button"
+                    className={`rounded-[10px] py-1.5 text-[11px] font-bold transition-all ${
+                      isSelected
+                        ? "bg-[#FFFDF9] text-[#B5532F] shadow-xs"
+                        : "text-[#6E5C4D] hover:text-[#3A2F2A]"
+                    }`}
+                    onClick={() => {
+                      if (tool === "text") {
+                        setTextSize(value);
+                        setTextEditor((prev) =>
+                          prev ? { ...prev, fontSize: value } : prev
+                        );
+                      } else {
+                        setTool("pen");
+                        setPenWidth(value);
+                      }
+                    }}
+                  >
+                    {label}
+                  </button>
+                );
+              })}
             </div>
           </div>
-          {tool === "text" ? (
-            <div>
-              <div className="mb-2 text-[11px] font-bold text-[#8A7766]">
-                Text size
-              </div>
-              <div className="flex items-center gap-1.5">
-                <button
-                  type="button"
-                  className={`rounded-xl border px-2.5 py-1 text-xs font-bold transition-colors ${
-                    textSize === TEXT_SIZES.small
-                      ? "border-[#B5532F] bg-[#FDF2EC] text-[#B5532F]"
-                      : "border-[#EADFD3] bg-[#FFFDF9] text-[#5C4E43] hover:bg-[#F7EFE6]"
-                  }`}
-                  onClick={() => {
-                    setTextSize(TEXT_SIZES.small);
-                    setTextEditor((prev) =>
-                      prev ? { ...prev, fontSize: TEXT_SIZES.small } : prev
-                    );
-                  }}
-                >
-                  Normal
-                </button>
-                <button
-                  type="button"
-                  className={`rounded-xl border px-2.5 py-1 text-xs font-bold transition-colors ${
-                    textSize === TEXT_SIZES.large
-                      ? "border-[#B5532F] bg-[#FDF2EC] text-[#B5532F]"
-                      : "border-[#EADFD3] bg-[#FFFDF9] text-[#5C4E43] hover:bg-[#F7EFE6]"
-                  }`}
-                  onClick={() => {
-                    setTextSize(TEXT_SIZES.large);
-                    setTextEditor((prev) =>
-                      prev ? { ...prev, fontSize: TEXT_SIZES.large } : prev
-                    );
-                  }}
-                >
-                  Large
-                </button>
-              </div>
-            </div>
-          ) : (
-            <div>
-              <div className="mb-2 text-[11px] font-bold text-[#8A7766]">
-                Thickness
-              </div>
-              <div className="flex items-center gap-1.5">
-                <button
-                  type="button"
-                  className={`rounded-xl border px-2.5 py-1 text-xs font-bold transition-colors ${
-                    tool === "pen" && penWidth === PEN_WIDTHS.thin
-                      ? "border-[#B5532F] bg-[#FDF2EC] text-[#B5532F]"
-                      : "border-[#EADFD3] bg-[#FFFDF9] text-[#5C4E43] hover:bg-[#F7EFE6]"
-                  }`}
-                  onClick={() => {
-                    setTool("pen");
-                    setPenWidth(PEN_WIDTHS.thin);
-                  }}
-                >
-                  Thin
-                </button>
-                <button
-                  type="button"
-                  className={`rounded-xl border px-2.5 py-1 text-xs font-bold transition-colors ${
-                    tool === "pen" && penWidth === PEN_WIDTHS.thick
-                      ? "border-[#B5532F] bg-[#FDF2EC] text-[#B5532F]"
-                      : "border-[#EADFD3] bg-[#FFFDF9] text-[#5C4E43] hover:bg-[#F7EFE6]"
-                  }`}
-                  onClick={() => {
-                    setTool("pen");
-                    setPenWidth(PEN_WIDTHS.thick);
-                  }}
-                >
-                  Thick
-                </button>
-              </div>
-            </div>
-          )}
         </div>
 
         {/* Bottom HUD row */}
