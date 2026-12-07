@@ -2029,7 +2029,7 @@ export default function Board({
                 commitTextEditor(textEditor);
               }
             }}
-            className="min-w-[200px] max-w-[min(480px,calc(100vw-24px))] resize rounded-xl border-2 border-dashed border-[#B5532F] bg-[#FFFDF9]/90 px-2.5 py-1.5 font-semibold shadow-sm outline-none placeholder:text-[#A5978B]"
+            className="min-w-[200px] max-w-[min(480px,calc(100vw-24px))] resize rounded-xl border-2 border-dashed border-[#B5532F] bg-transparent px-2.5 py-1.5 font-semibold outline-none placeholder:text-[#A5978B]"
             style={{
               color: textEditor.color,
               fontSize: `${Math.max(12, Math.round(textEditor.fontSize * camera.zoom))}px`,
