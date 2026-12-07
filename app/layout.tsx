@@ -23,7 +23,7 @@ export default function RootLayout({
     <html lang="en" className={nunito.variable}>
       <body
         suppressHydrationWarning
-        className="min-h-screen bg-white text-black antialiased font-[family-name:var(--font-nunito),system-ui,sans-serif]"
+        className="min-h-screen bg-[#FBF6EF] text-[#3A2F2A] antialiased font-[family-name:var(--font-nunito),system-ui,sans-serif]"
       >
         {children}
       </body>
